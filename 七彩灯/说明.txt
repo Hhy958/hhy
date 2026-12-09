@@ -1,0 +1,18 @@
+﻿七彩灯（RGB 彩虹渐变）程序存档
+存档时间：2026-12-09
+
+主工程：D:\gongchengmoban\Demo_Code\Project\RVMDK（uv4）\iSO-STM32.uvprojx
+
+main.c 顶部两个开关：
+  MODE_RGB_RAINBOW  1 = 七彩灯；0 = 昨天的 SOS 蜂鸣器（代码保留在 #else 分支）
+  RAINBOW_BEEP      0 = 静音；1 = 每个颜色响一声短鸣
+
+引脚（野火指南者 / STM32F103VET6）：
+  PB5 = R（TIM3_CH2）  PB0 = G（TIM3_CH3）  PB1 = B（TIM3_CH4）  共阳极，低电平点亮
+  BEEP = PA8
+
+烧录参数（mcuisp / FlyMcu）：
+  COM3，115200bps，勾选"DTR的低电平复位，RTS高电平进BootLoader"
+  勾选 校验、编程后执行
+
+固件：七彩灯.hex（6343 字节，2026-12-09 10:54 编译，已实测烧录成功）

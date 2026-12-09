@@ -458,14 +458,19 @@
               <FilePath>..\..\Libraries\FWlib\src\misc.c</FilePath>
             </File>
             <File>
+              <FileName>stm32f10x_rcc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\Libraries\FWlib\src\stm32f10x_rcc.c</FilePath>
+            </File>
+            <File>
               <FileName>stm32f10x_gpio.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\Libraries\FWlib\src\stm32f10x_gpio.c</FilePath>
             </File>
             <File>
-              <FileName>stm32f10x_rcc.c</FileName>
+              <FileName>stm32f10x_tim.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\..\Libraries\FWlib\src\stm32f10x_rcc.c</FilePath>
+              <FilePath>..\..\Libraries\FWlib\src\stm32f10x_tim.c</FilePath>
             </File>
           </Files>
         </Group>

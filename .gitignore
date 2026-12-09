@@ -71,3 +71,6 @@ git/
 # Keep the Keil project file so the repo can be opened after cloning
 !*.uvprojx
 *.uvguix.*
+
+# Keep the rainbow-light firmware snapshot
+!七彩灯/*.hex
