@@ -16,8 +16,8 @@
  *    BEEP : PA8 → R44(100Ω) → Q3(S8550, PNP) 基极
  *           PNP 低电平导通 → PA8 拉低时蜂鸣器响
  *
- *    KEY1 : PA0  ，R4 4.7K 上拉，按下读到 0
- *    KEY2 : PC13 ，R5 4.7K 上拉，按下读到 0
+ *    KEY1 : PA0  ，R4 4.7K 下拉到地，按下接 3V3（读到 1）
+ *    KEY2 : PC13 ，R5 4.7K 下拉到地，按下接 3V3（读到 1）
  ******************************************************************************/
 
 #include "stm32f10x.h"
@@ -83,15 +83,15 @@ static void KEY_GPIO_Init(void)
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOC, ENABLE);
 
-    /* K1 = PA0 上拉输入 */
+    /* K1 = PA0：板上 R4 4.7K 下拉到地，按下接 3V3 -> 读到 1 */
     gpio.GPIO_Pin   = KEY1_PIN;
-    gpio.GPIO_Mode  = GPIO_Mode_IPU;
+    gpio.GPIO_Mode  = GPIO_Mode_IPD;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(KEY1_PORT, &gpio);
 
-    /* K2 = PC13 上拉输入 */
+    /* K2 = PC13：板上 R5 4.7K 下拉到地，按下接 3V3 -> 读到 1 */
     gpio.GPIO_Pin   = KEY2_PIN;
-    gpio.GPIO_Mode  = GPIO_Mode_IPU;
+    gpio.GPIO_Mode  = GPIO_Mode_IPD;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(KEY2_PORT, &gpio);
 }
@@ -292,8 +292,9 @@ static void SOS_Tick(void)
 }
 
 /* ======================= 按键扫描 ======================= */
-/* 每 10ms 调用一次：连续 3 次（30ms）读到低电平才认一次按下，
- * 之后计数停住，按住不放也不会重复触发 */
+/* 每 10ms 调用一次：连续 3 次（30ms）读到高电平才认一次按下，
+ * 之后计数停住，按住不放也不会重复触发。
+ * 板上按键是 4.7K 下拉 + 按下接 3V3，所以按下读 1、松开读 0。 */
 static void Key_Scan(void)
 {
     static uint8_t k1_cnt = 0;
@@ -303,7 +304,7 @@ static void Key_Scan(void)
     uint8_t k2 = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN);
 
     /* ---- K1：七彩灯开关 ---- */
-    if (k1 == 0)
+    if (k1 == 1)
     {
         if (k1_cnt < 4)
         {
@@ -328,7 +329,7 @@ static void Key_Scan(void)
     }
 
     /* ---- K2：SOS 开关 ---- */
-    if (k2 == 0)
+    if (k2 == 1)
     {
         if (k2_cnt < 4)
         {

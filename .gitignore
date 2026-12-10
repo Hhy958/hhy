@@ -74,3 +74,4 @@ git/
 
 # Keep the rainbow-light firmware snapshot
 !七彩灯/*.hex
+*.uvoptx
