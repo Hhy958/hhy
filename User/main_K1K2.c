@@ -33,8 +33,10 @@
 #define BEEP_PORT           GPIOA
 #define BEEP_PIN            GPIO_Pin_8
 
-/* S8550 是 PNP：低电平鸣响。若实测相反，把这里改成 0 */
-#define BEEP_ACTIVE_LOW     1
+/* 实测这块板子是"高电平鸣响"（PA8 输出高 -> 三极管导通 -> 蜂鸣器响），
+ * 所以这里取 0：BEEP_ON() = 输出高，BEEP_OFF() = 输出低（上电即静音）。
+ * 如果换板子实测是低电平才响，把这里改回 1。 */
+#define BEEP_ACTIVE_LOW     0
 
 #if BEEP_ACTIVE_LOW
   #define BEEP_ON()         GPIO_ResetBits(BEEP_PORT, BEEP_PIN)
