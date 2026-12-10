@@ -477,15 +477,25 @@
         <Group>
           <GroupName>USER</GroupName>
           <Files>
-            <File>
+                        <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\main.c</FilePath>
+              <FileOption>
+                <CommonProperty>
+                  <IncludeInBuild>0</IncludeInBuild>
+                </CommonProperty>
+              </FileOption>
             </File>
             <File>
               <FileName>bsp_beep.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\bsp_beep.c</FilePath>
+            </File>
+            <File>
+              <FileName>main_K1K2.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\main_K1K2.c</FilePath>
             </File>
             <File>
               <FileName>main_RGB7_sevencolour.c</FileName>
