@@ -487,6 +487,51 @@
               <FileType>1</FileType>
               <FilePath>..\..\User\bsp_beep.c</FilePath>
             </File>
+            <File>
+              <FileName>main_RGB7_sevencolour.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\main_RGB7_sevencolour.c</FilePath>
+              <FileOption>
+                <CommonProperty>
+                  <IncludeInBuild>0</IncludeInBuild>
+                </CommonProperty>
+              </FileOption>
+            </File>
+            <File>
+              <FileName>main_SOS_comment.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\main_SOS_comment.c</FilePath>
+              <FileOption>
+                <CommonProperty>
+                  <IncludeInBuild>0</IncludeInBuild>
+                </CommonProperty>
+              </FileOption>
+            </File>
+            <File>
+              <FileName>stm32f10x_it.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\stm32f10x_it.c</FilePath>
+              <FileOption>
+                <CommonProperty>
+                  <IncludeInBuild>0</IncludeInBuild>
+                </CommonProperty>
+              </FileOption>
+            </File>
+            <File>
+              <FileName>bsp_beep.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\bsp_beep.h</FilePath>
+            </File>
+            <File>
+              <FileName>stm32f10x_conf.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\stm32f10x_conf.h</FilePath>
+            </File>
+            <File>
+              <FileName>stm32f10x_it.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\stm32f10x_it.h</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>
