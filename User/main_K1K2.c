@@ -4,8 +4,9 @@
  *
  * 功能   :
  *    K1 (PA0)  —— 按一次：七彩灯开始彩虹渐变；再按一次：关灯
- *    K2 (PC13) —— 按一次：蜂鸣器循环播放 SOS；再按一次：停止
- *    两个按键互相独立，都是一次按下切换一次状态（按住不放不会连发）
+ *    K2 (PC13) —— 按一次：蜂鸣器播放"一轮"短 SOS（约 1.6 秒），播完自动停
+ *                 不按就完全不响，不需要再按一次去停
+ *    两个按键都是"按一次动一次"，按住不放不会连发
  *
  * 硬件连接（依据《野火_指南者原理图_2020-05-06》）：
  *    RGB  : PB5 = TIM3_CH2（部分重映射）→ R
@@ -32,8 +33,7 @@
 #define BEEP_PORT           GPIOA
 #define BEEP_PIN            GPIO_Pin_8
 
-/* S8550 是 PNP：低电平鸣响。
- * 如果你的板子实测是反的（高电平才响），把这里改成 0 即可。 */
+/* S8550 是 PNP：低电平鸣响。若实测相反，把这里改成 0 */
 #define BEEP_ACTIVE_LOW     1
 
 #if BEEP_ACTIVE_LOW
@@ -51,21 +51,24 @@
 
 #define PWM_TOP             255         /* PWM 满量程 0~255 */
 
+#define KEY_SCAN_MS         10          /* 10ms 扫一次按键 */
+#define KEY_DEBOUNCE        3           /* 连续 3 次读到同一电平才认（30ms 去抖） */
+
 /* ======================= 运行状态 ======================= */
 static uint32_t s_now      = 0;         /* 毫秒计时，主循环里累加 */
 static uint8_t  s_rgb_run  = 0;         /* 七彩灯：1 = 正在跑 */
-static uint8_t  s_sos_run  = 0;         /* SOS   ：1 = 正在响 */
+static uint8_t  s_sos_run  = 0;         /* SOS   ：1 = 正在响（一轮） */
 
 /* ======================= 1ms 节拍（轮询 SysTick，不用中断） ======================= */
 /* 注意：SysTick 只初始化一次！
- * 以前是每等一次就重写 LOAD/VAL/CTRL，而写 VAL=0 会让计数器在下一个时钟
- * 立刻溢出并置 COUNTFLAG，于是“等 1ms”退化成“几乎不等”，主循环狂奔，
- * SOS 的 18 步在微秒内跑完并不断循环，蜂鸣器听起来就是连续长鸣、停不下来。 */
+ * 若每等一次就重写 LOAD/VAL，写 VAL=0 会让计数器立刻溢出置 COUNTFLAG，
+ * “等 1ms”退化成“几乎不等”，主循环狂奔，SOS 会在微秒内跑完并反复重启，
+ * 听起来就是连续长鸣、停不下来。 */
 static void SysTick_Init_1ms(void)
 {
     SysTick->CTRL = 0x00000000;
     SysTick->LOAD = 72000 - 1;                          /* 72MHz -> 72000 次 = 1ms */
-    SysTick->VAL  = 71999;                              /* 从接近满值起跑，避免立刻置标志 */
+    SysTick->VAL  = 71999;
     SysTick->CTRL = 0x00000005;                         /* 时钟=HCLK，使能，不开中断 */
 }
 
@@ -73,14 +76,6 @@ static void SysTick_1ms_Wait(void)
 {
     while ((SysTick->CTRL & 0x00010000) == 0)            /* 读 CTRL 会自动清 COUNTFLAG */
     {
-    }
-}
-
-static void Delay_ms(uint32_t ms)
-{
-    while (ms--)
-    {
-        SysTick_1ms_Wait();
     }
 }
 
@@ -226,7 +221,7 @@ static void RGB_Tick(void)
     }
 }
 
-/* ======================= SOS 蜂鸣 ======================= */
+/* ======================= SOS 蜂鸣（只播一轮，短版） ======================= */
 typedef struct
 {
     uint16_t ms;        /* 这一步持续多少毫秒 */
@@ -235,59 +230,46 @@ typedef struct
 
 /*
  * S : 滴 滴 滴       O : 嗒 嗒 嗒       S : 滴 滴 滴
- * 点 200ms，划 600ms，点与点之间停 200ms，
- * 字母之间停 600ms，单词之间停 1400ms
+ * 点 60ms，划 180ms，间隔 60ms，字母之间停 180ms
+ * 整轮约 1.6 秒，播完就静音
  */
 static const SosStep SOS_SEQ[] =
 {
-    {200, 1}, {200, 0}, {200, 1}, {200, 0}, {200, 1}, {600, 0},     /* S + 字母间隔 */
-    {600, 1}, {200, 0}, {600, 1}, {200, 0}, {600, 1}, {600, 0},     /* O + 字母间隔 */
-    {200, 1}, {200, 0}, {200, 1}, {200, 0}, {200, 1}, {1400, 0}     /* S + 单词间隔 */
+    { 60, 1}, { 60, 0}, { 60, 1}, { 60, 0}, { 60, 1}, {180, 0},     /* S + 字母间隔 */
+    {180, 1}, { 60, 0}, {180, 1}, { 60, 0}, {180, 1}, {180, 0},     /* O + 字母间隔 */
+    { 60, 1}, { 60, 0}, { 60, 1}, { 60, 0}, { 60, 1}, {  0, 0}      /* S 结束 */
 };
 
 #define SOS_LEN      (sizeof(SOS_SEQ) / sizeof(SOS_SEQ[0]))
 
-static uint8_t  s_sos_idx    = 0;
-static uint32_t s_sos_next   = 0;
-static uint8_t  s_sos_started = 0;
+static uint8_t  s_sos_idx  = 0;
+static uint32_t s_sos_next = 0;
 
-static void SOS_Stop(void)
+/* 开始播放一轮（重复调用不会叠加） */
+static void SOS_PlayOnce(void)
 {
+    if (s_sos_run)
+    {
+        return;
+    }
+    s_sos_idx  = 0;
+    s_sos_next = s_now;
+    s_sos_run  = 1;
     BEEP_OFF();
-    s_sos_started = 0;
-    s_sos_idx     = 0;
 }
 
-static void SOS_Start(void)
-{
-    s_sos_idx     = 0;
-    s_sos_started = 0;          /* 让 Tick 里从头开始 */
-}
-
+/* 每 1ms 调一次：按表推进，播完自动关蜂鸣器 */
 static void SOS_Tick(void)
 {
-    if (s_sos_started == 0)
-    {
-        s_sos_started = 1;
-        s_sos_next    = s_now;                      /* 立刻执行第一步 */
-    }
-
-    if ((uint32_t)(s_now - s_sos_next) > 0x7FFFFFFF) /* s_now 还没到 */
-    {
-        return;
-    }
-    if (s_now < s_sos_next)
+    if ((int32_t)(s_now - s_sos_next) < 0)              /* 还没到下一步的时间 */
     {
         return;
     }
 
-    if (s_sos_idx >= SOS_LEN)
+    if (s_sos_idx >= SOS_LEN)                           /* 一轮播完 -> 静音收工 */
     {
-        /* 一轮 SOS 播完：关蜂鸣器，结束本次工作；再按 K2 会重新播一轮 */
         BEEP_OFF();
-        s_sos_run     = 0;
-        s_sos_started = 0;
-        s_sos_idx     = 0;
+        s_sos_run = 0;
         return;
     }
 
@@ -306,34 +288,49 @@ static void SOS_Tick(void)
 
 /* ======================= 按键扫描 ======================= */
 /* 每 10ms 调用一次。
- * 判定规则：必须先读到 0（松开）才“武装”，之后连续 3 次（30ms）读到 1 才算一次按下；
- * 触发后立即解除武装，按住不放不会连发，上电时引脚若是高电平也不会误触发。
+ * 规则：连续 3 次（30ms）读到同一电平才认为电平真的变了，
+ *       只有"松开(0) -> 按下(1)"这一下才动作，按住不放不会重复触发。
  * 板上按键是 4.7K 下拉 + 按下接 3V3，所以松开读 0、按下读 1。 */
+static uint8_t s_k1_prev   = 0;        /* 上一次采样值 */
+static uint8_t s_k1_stable = 0;        /* 已确认的稳定电平 */
+static uint8_t s_k1_cnt    = 0;
+static uint8_t s_k2_prev   = 0;
+static uint8_t s_k2_stable = 0;
+static uint8_t s_k2_cnt    = 0;
+
+/* 上电时用当前电平做初始值：若引脚本来就是高，也不会误触发一次 */
+static void Key_State_Init(void)
+{
+    s_k1_stable = GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN);
+    s_k1_prev   = s_k1_stable;
+    s_k1_cnt    = 0;
+
+    s_k2_stable = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN);
+    s_k2_prev   = s_k2_stable;
+    s_k2_cnt    = 0;
+}
+
 static void Key_Scan(void)
 {
-    static uint8_t k1_cnt   = 0;
-    static uint8_t k2_cnt   = 0;
-    static uint8_t k1_armed = 0;
-    static uint8_t k2_armed = 0;
-
     uint8_t k1 = GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN);
     uint8_t k2 = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN);
 
-    /* ---- K1：七彩灯开关 ---- */
-    if (k1 == 0)
+    /* ---------- K1：七彩灯开 / 关 ---------- */
+    if (k1 != s_k1_prev)
     {
-        k1_armed = 1;
-        k1_cnt   = 0;
+        s_k1_prev = k1;
+        s_k1_cnt  = 0;
     }
-    else if (k1_armed)
+    else if (s_k1_cnt < KEY_DEBOUNCE)
     {
-        if (k1_cnt < 3)
+        s_k1_cnt++;
+    }
+
+    if ((s_k1_cnt >= KEY_DEBOUNCE) && (s_k1_stable != k1))
+    {
+        s_k1_stable = k1;
+        if (k1 == 1)                                     /* 松 -> 按：切一次 */
         {
-            k1_cnt++;
-        }
-        if (k1_cnt == 3)
-        {
-            k1_armed = 0;                            /* 一次按下只切一次 */
             s_rgb_run = (uint8_t)(!s_rgb_run);
             if (s_rgb_run)
             {
@@ -346,30 +343,23 @@ static void Key_Scan(void)
         }
     }
 
-    /* ---- K2：SOS 开关 ---- */
-    if (k2 == 0)
+    /* ---------- K2：播一轮短 SOS ---------- */
+    if (k2 != s_k2_prev)
     {
-        k2_armed = 1;
-        k2_cnt   = 0;
+        s_k2_prev = k2;
+        s_k2_cnt  = 0;
     }
-    else if (k2_armed)
+    else if (s_k2_cnt < KEY_DEBOUNCE)
     {
-        if (k2_cnt < 3)
+        s_k2_cnt++;
+    }
+
+    if ((s_k2_cnt >= KEY_DEBOUNCE) && (s_k2_stable != k2))
+    {
+        s_k2_stable = k2;
+        if (k2 == 1)                                     /* 松 -> 按：播一轮 */
         {
-            k2_cnt++;
-        }
-        if (k2_cnt == 3)
-        {
-            k2_armed = 0;                            /* 一次按下只切一次 */
-            s_sos_run = (uint8_t)(!s_sos_run);
-            if (s_sos_run)
-            {
-                SOS_Start();
-            }
-            else
-            {
-                SOS_Stop();
-            }
+            SOS_PlayOnce();
         }
     }
 }
@@ -384,16 +374,16 @@ int main(void)
     SysTick_Init_1ms();                 /* 节拍定时器只配一次 */
 
     RGB_AllOff();
-    BEEP_OFF();
+    BEEP_OFF();                         /* 上电不响，静音待命 */
 
-    Delay_ms(50);                       /* 上电等电源稳定 */
+    Key_State_Init();                   /* 记录按键上电时的电平 */
 
     while (1)
     {
         SysTick_1ms_Wait();                 /* 主循环 1ms 一拍 */
         s_now++;
 
-        if ((s_now % 10) == 0)              /* 每 10ms 扫一次按键 */
+        if ((s_now % KEY_SCAN_MS) == 0)     /* 每 10ms 扫一次按键 */
         {
             Key_Scan();
         }
