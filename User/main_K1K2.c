@@ -57,15 +57,23 @@ static uint8_t  s_rgb_run  = 0;         /* 七彩灯：1 = 正在跑 */
 static uint8_t  s_sos_run  = 0;         /* SOS   ：1 = 正在响 */
 
 /* ======================= 1ms 节拍（轮询 SysTick，不用中断） ======================= */
+/* 注意：SysTick 只初始化一次！
+ * 以前是每等一次就重写 LOAD/VAL/CTRL，而写 VAL=0 会让计数器在下一个时钟
+ * 立刻溢出并置 COUNTFLAG，于是“等 1ms”退化成“几乎不等”，主循环狂奔，
+ * SOS 的 18 步在微秒内跑完并不断循环，蜂鸣器听起来就是连续长鸣、停不下来。 */
+static void SysTick_Init_1ms(void)
+{
+    SysTick->CTRL = 0x00000000;
+    SysTick->LOAD = 72000 - 1;                          /* 72MHz -> 72000 次 = 1ms */
+    SysTick->VAL  = 71999;                              /* 从接近满值起跑，避免立刻置标志 */
+    SysTick->CTRL = 0x00000005;                         /* 时钟=HCLK，使能，不开中断 */
+}
+
 static void SysTick_1ms_Wait(void)
 {
-    SysTick->LOAD = 72000 - 1;                          /* 72MHz -> 72000 次 = 1ms */
-    SysTick->VAL  = 0;
-    SysTick->CTRL = 0x00000005;                         /* 时钟=HCLK，使能，不开中断 */
-    while ((SysTick->CTRL & 0x00010000) == 0)            /* 等 COUNTFLAG 置位 */
+    while ((SysTick->CTRL & 0x00010000) == 0)            /* 读 CTRL 会自动清 COUNTFLAG */
     {
     }
-    SysTick->CTRL = 0;
 }
 
 static void Delay_ms(uint32_t ms)
@@ -275,7 +283,12 @@ static void SOS_Tick(void)
 
     if (s_sos_idx >= SOS_LEN)
     {
-        s_sos_idx = 0;                              /* 一轮放完，接着下一轮 */
+        /* 一轮 SOS 播完：关蜂鸣器，结束本次工作；再按 K2 会重新播一轮 */
+        BEEP_OFF();
+        s_sos_run     = 0;
+        s_sos_started = 0;
+        s_sos_idx     = 0;
+        return;
     }
 
     if (SOS_SEQ[s_sos_idx].level)
@@ -292,26 +305,35 @@ static void SOS_Tick(void)
 }
 
 /* ======================= 按键扫描 ======================= */
-/* 每 10ms 调用一次：连续 3 次（30ms）读到高电平才认一次按下，
- * 之后计数停住，按住不放也不会重复触发。
- * 板上按键是 4.7K 下拉 + 按下接 3V3，所以按下读 1、松开读 0。 */
+/* 每 10ms 调用一次。
+ * 判定规则：必须先读到 0（松开）才“武装”，之后连续 3 次（30ms）读到 1 才算一次按下；
+ * 触发后立即解除武装，按住不放不会连发，上电时引脚若是高电平也不会误触发。
+ * 板上按键是 4.7K 下拉 + 按下接 3V3，所以松开读 0、按下读 1。 */
 static void Key_Scan(void)
 {
-    static uint8_t k1_cnt = 0;
-    static uint8_t k2_cnt = 0;
+    static uint8_t k1_cnt   = 0;
+    static uint8_t k2_cnt   = 0;
+    static uint8_t k1_armed = 0;
+    static uint8_t k2_armed = 0;
 
     uint8_t k1 = GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN);
     uint8_t k2 = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN);
 
     /* ---- K1：七彩灯开关 ---- */
-    if (k1 == 1)
+    if (k1 == 0)
     {
-        if (k1_cnt < 4)
+        k1_armed = 1;
+        k1_cnt   = 0;
+    }
+    else if (k1_armed)
+    {
+        if (k1_cnt < 3)
         {
             k1_cnt++;
         }
         if (k1_cnt == 3)
         {
+            k1_armed = 0;                            /* 一次按下只切一次 */
             s_rgb_run = (uint8_t)(!s_rgb_run);
             if (s_rgb_run)
             {
@@ -323,20 +345,22 @@ static void Key_Scan(void)
             }
         }
     }
-    else
-    {
-        k1_cnt = 0;
-    }
 
     /* ---- K2：SOS 开关 ---- */
-    if (k2 == 1)
+    if (k2 == 0)
     {
-        if (k2_cnt < 4)
+        k2_armed = 1;
+        k2_cnt   = 0;
+    }
+    else if (k2_armed)
+    {
+        if (k2_cnt < 3)
         {
             k2_cnt++;
         }
         if (k2_cnt == 3)
         {
+            k2_armed = 0;                            /* 一次按下只切一次 */
             s_sos_run = (uint8_t)(!s_sos_run);
             if (s_sos_run)
             {
@@ -348,10 +372,6 @@ static void Key_Scan(void)
             }
         }
     }
-    else
-    {
-        k2_cnt = 0;
-    }
 }
 
 /* ======================= 主函数 ======================= */
@@ -360,6 +380,8 @@ int main(void)
     KEY_GPIO_Init();
     BEEP_GPIO_Init();
     RGB_PWM_Init();
+
+    SysTick_Init_1ms();                 /* 节拍定时器只配一次 */
 
     RGB_AllOff();
     BEEP_OFF();
