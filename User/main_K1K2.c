@@ -8,23 +8,32 @@
  *                 不按就完全不响，不需要再按一次去停
  *    两个按键都是"按一次动一次"，按住不放不会连发
  *
+ * 【中断版 V2.0】全部工作都在中断里完成，主循环只睡觉（WFI）：
+ *    SysTick 中断 1ms 一次  —— 系统时基，并推进按键消抖、七彩过渡、SOS 节奏
+ *    EXTI0 中断            —— K1 (PA0) 上升沿（按下接 3V3）
+ *    EXTI15_10 中断        —— K2 (PC13) 上升沿
+ *    中断服务函数直接写在本文件里，所以工程里的 stm32f10x_it.c 保持"排除编译"；
+ *    若以后要在 stm32f10x_it.c 里写中断，先把本文件末尾的三个函数删掉，
+ *    否则会出现重复定义。
+ *
  * 硬件连接（依据《野火_指南者原理图_2020-05-06》）：
  *    RGB  : PB5 = TIM3_CH2（部分重映射）→ R
  *           PB0 = TIM3_CH3             → G
  *           PB1 = TIM3_CH4             → B
  *           共阳极接 3.3V，GPIO 输出低电平才点亮 → CCR 越大越暗
  *
- *    BEEP : PA8 → R44(100Ω) → Q3(S8550, PNP) 基极
- *           PNP 低电平导通 → PA8 拉低时蜂鸣器响
+ *    BEEP : PA8 —— 实测高电平鸣响（PA8 输出高 -> 三极管导通 -> 响）
  *
- *    KEY1 : PA0  ，R4 4.7K 下拉到地，按下接 3V3（读到 1）
- *    KEY2 : PC13 ，R5 4.7K 下拉到地，按下接 3V3（读到 1）
+ *    KEY1 : PA0  ，R4 4.7K 下拉到地，按下接 3V3（读到 1，上升沿）
+ *    KEY2 : PC13 ，R5 4.7K 下拉到地，按下接 3V3（读到 1，上升沿）
  *
  * 版本记录：
  *    V1.0  2026-12-10  按键切换版：K1 开关七彩灯，K2 开关 SOS
- *    V1.1  2026-12-10  修正蜂鸣器极性（PA8 高电平鸣响，上电静音）；
+ *    V1.1  2026-12-10  修正蜂鸣器极性（高电平鸣响，上电静音）；
  *                      K2 改为按一次只播一轮短 SOS（约 1.6 秒），播完自动停；
  *                      按键去抖改为"稳定电平变化"，按住不放不会连发
+ *    V2.0  2026-12-14  改为中断驱动：SysTick 1ms 时基 + EXTI 外部中断按键，
+ *                      主循环只 WFI 休眠，不再用任何阻塞延时
  ******************************************************************************/
 
 #include "stm32f10x.h"
@@ -32,16 +41,21 @@
 /* ======================= 引脚定义 ======================= */
 #define KEY1_PORT           GPIOA
 #define KEY1_PIN            GPIO_Pin_0
+#define KEY1_EXTI_LINE      EXTI_Line0
+#define KEY1_EXTI_PORT_SRC  GPIO_PortSourceGPIOA
+#define KEY1_EXTI_PIN_SRC   GPIO_PinSource0
 
 #define KEY2_PORT           GPIOC
 #define KEY2_PIN            GPIO_Pin_13
+#define KEY2_EXTI_LINE      EXTI_Line13
+#define KEY2_EXTI_PORT_SRC  GPIO_PortSourceGPIOC
+#define KEY2_EXTI_PIN_SRC   GPIO_PinSource13
 
 #define BEEP_PORT           GPIOA
 #define BEEP_PIN            GPIO_Pin_8
 
-/* 实测这块板子是"高电平鸣响"（PA8 输出高 -> 三极管导通 -> 蜂鸣器响），
- * 所以这里取 0：BEEP_ON() = 输出高，BEEP_OFF() = 输出低（上电即静音）。
- * 如果换板子实测是低电平才响，把这里改回 1。 */
+/* 实测这块板子是高电平鸣响（PA8 输出高 -> 三极管导通 -> 蜂鸣器响），
+ * 所以这里取 0：BEEP_ON() = 输出高，BEEP_OFF() = 输出低（上电即静音）。 */
 #define BEEP_ACTIVE_LOW     0
 
 #if BEEP_ACTIVE_LOW
@@ -59,40 +73,44 @@
 
 #define PWM_TOP             255         /* PWM 满量程 0~255 */
 
-#define KEY_SCAN_MS         10          /* 10ms 扫一次按键 */
-#define KEY_DEBOUNCE        3           /* 连续 3 次读到同一电平才认（30ms 去抖） */
+#define KEY_DEBOUNCE_MS     15          /* 捕获到上升沿后，等 15ms 再确认电平 */
 
-/* ======================= 运行状态 ======================= */
-static uint32_t s_now      = 0;         /* 毫秒计时，主循环里累加 */
-static uint8_t  s_rgb_run  = 0;         /* 七彩灯：1 = 正在跑 */
-static uint8_t  s_sos_run  = 0;         /* SOS   ：1 = 正在响（一轮） */
+/* ======================= 运行状态（中断与主循环共享，加 volatile） ======================= */
+static volatile uint32_t s_ms      = 0;    /* 系统时基，SysTick 中断里每 1ms +1 */
+static volatile uint8_t  s_rgb_run = 0;    /* 七彩灯：1 = 正在跑 */
+static volatile uint8_t  s_sos_run = 0;    /* SOS   ：1 = 正在播 */
 
-/* ======================= 1ms 节拍（轮询 SysTick，不用中断） ======================= */
-/* 注意：SysTick 只初始化一次！
- * 若每等一次就重写 LOAD/VAL，写 VAL=0 会让计数器立刻溢出置 COUNTFLAG，
- * “等 1ms”退化成“几乎不等”，主循环狂奔，SOS 会在微秒内跑完并反复重启，
- * 听起来就是连续长鸣、停不下来。 */
-static void SysTick_Init_1ms(void)
+/* 按键消抖：EXTI 只负责"捕获到一次上升沿"，真正的判定放 SysTick 里做 */
+typedef struct
+{
+    volatile uint8_t pend;          /* 1 = 已捕获边沿，正在等消抖 */
+    volatile uint8_t cnt;           /* 剩余消抖毫秒数 */
+} KeyDb_t;
+
+static KeyDb_t s_k1;
+static KeyDb_t s_k2;
+
+/* ======================= SysTick：1ms 中断时基 ======================= */
+/* 注意：只在这里配置一次，之后不再碰 LOAD/VAL。
+ * 以前在延时函数里每轮写 VAL=0，会让计数器立刻溢出置 COUNTFLAG，
+ * "等 1ms"退化成"几乎不等"，SOS 就会变成连续长鸣。 */
+static void SysTick_Init_1ms_IT(void)
 {
     SysTick->CTRL = 0x00000000;
     SysTick->LOAD = 72000 - 1;                          /* 72MHz -> 72000 次 = 1ms */
-    SysTick->VAL  = 71999;
-    SysTick->CTRL = 0x00000005;                         /* 时钟=HCLK，使能，不开中断 */
-}
-
-static void SysTick_1ms_Wait(void)
-{
-    while ((SysTick->CTRL & 0x00010000) == 0)            /* 读 CTRL 会自动清 COUNTFLAG */
-    {
-    }
+    SysTick->VAL  = 0;
+    SysTick->CTRL = 0x00000007;                         /* 时钟=HCLK，中断使能，计数使能 */
 }
 
 /* ======================= GPIO 初始化 ======================= */
-static void KEY_GPIO_Init(void)
+static void KEY_EXTI_Init(void)
 {
     GPIO_InitTypeDef gpio;
+    EXTI_InitTypeDef exti;
+    NVIC_InitTypeDef nvic;
 
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOC, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOC |
+                           RCC_APB2Periph_AFIO, ENABLE);
 
     /* K1 = PA0：板上 R4 4.7K 下拉到地，按下接 3V3 -> 读到 1 */
     gpio.GPIO_Pin   = KEY1_PIN;
@@ -102,9 +120,38 @@ static void KEY_GPIO_Init(void)
 
     /* K2 = PC13：板上 R5 4.7K 下拉到地，按下接 3V3 -> 读到 1 */
     gpio.GPIO_Pin   = KEY2_PIN;
-    gpio.GPIO_Mode  = GPIO_Mode_IPD;
-    gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(KEY2_PORT, &gpio);
+
+    /* 把 EXTI0 连到 PA0、EXTI13 连到 PC13 */
+    GPIO_EXTILineConfig(KEY1_EXTI_PORT_SRC, KEY1_EXTI_PIN_SRC);
+    GPIO_EXTILineConfig(KEY2_EXTI_PORT_SRC, KEY2_EXTI_PIN_SRC);
+
+    /* 上升沿触发：松手是低，按下变高 */
+    exti.EXTI_Mode    = EXTI_Mode_Interrupt;
+    exti.EXTI_Trigger = EXTI_Trigger_Rising;
+    exti.EXTI_LineCmd = ENABLE;
+
+    exti.EXTI_Line = KEY1_EXTI_LINE;
+    EXTI_Init(&exti);
+
+    exti.EXTI_Line = KEY2_EXTI_LINE;
+    EXTI_Init(&exti);
+
+    /* 清掉上电时可能残留的挂起标志，避免一上电就误触发一次 */
+    EXTI_ClearITPendingBit(KEY1_EXTI_LINE | KEY2_EXTI_LINE);
+
+    /* NVIC：K2 所在的是 EXTI15_10 共用中断 */
+    nvic.NVIC_IRQChannel                   = EXTI0_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 1;
+    nvic.NVIC_IRQChannelSubPriority        = 0;
+    nvic.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&nvic);
+
+    nvic.NVIC_IRQChannel                   = EXTI15_10_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 1;
+    nvic.NVIC_IRQChannelSubPriority        = 1;
+    nvic.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&nvic);
 }
 
 static void BEEP_GPIO_Init(void)
@@ -140,10 +187,10 @@ static void RGB_PWM_Init(void)
     GPIO_Init(RGB_PORT, &gpio);
 
     /* 1MHz 计数，周期 256 -> PWM 约 3.9kHz */
-    tb.TIM_Prescaler     = 71;
-    tb.TIM_CounterMode   = TIM_CounterMode_Up;
-    tb.TIM_Period        = PWM_TOP;                      /* ARR = 255 */
-    tb.TIM_ClockDivision = TIM_CKD_DIV1;
+    tb.TIM_Prescaler         = 71;
+    tb.TIM_CounterMode       = TIM_CounterMode_Up;
+    tb.TIM_Period            = PWM_TOP;                  /* ARR = 255 */
+    tb.TIM_ClockDivision     = TIM_CKD_DIV1;
     tb.TIM_RepetitionCounter = 0;
     TIM_TimeBaseInit(TIM3, &tb);
 
@@ -177,7 +224,7 @@ static const uint8_t COLOR_TAB[7][3] =
 
 static uint8_t  s_col_idx  = 0;
 static uint8_t  s_step     = 0;
-static uint32_t s_rgb_last = 0;
+static uint8_t  s_step_cnt = 0;     /* 30ms 计数（1ms 中断里累加） */
 
 /* 共阳极：写入的 CCR 越大，灯越暗 */
 static void RGB_SetLevel(uint8_t r, uint8_t g, uint8_t b)
@@ -196,20 +243,22 @@ static void RGB_Restart(void)
 {
     s_col_idx  = 0;
     s_step     = 0;
-    s_rgb_last = s_now;
+    s_step_cnt = 0;
+    RGB_SetLevel(COLOR_TAB[0][0], COLOR_TAB[0][1], COLOR_TAB[0][2]);
 }
 
-static void RGB_Tick(void)
+/* 在 SysTick 中断里每 1ms 调一次 */
+static void RGB_Tick_ISR(void)
 {
     uint8_t  next;
     uint8_t  r, g, b;
     uint16_t inv;
 
-    if ((uint32_t)(s_now - s_rgb_last) < STEP_MS)
+    if (++s_step_cnt < STEP_MS)
     {
         return;
     }
-    s_rgb_last = s_now;
+    s_step_cnt = 0;
 
     next = (uint8_t)((s_col_idx + 1) % COLOR_NUM);
 
@@ -245,32 +294,28 @@ static const SosStep SOS_SEQ[] =
 {
     { 60, 1}, { 60, 0}, { 60, 1}, { 60, 0}, { 60, 1}, {180, 0},     /* S + 字母间隔 */
     {180, 1}, { 60, 0}, {180, 1}, { 60, 0}, {180, 1}, {180, 0},     /* O + 字母间隔 */
-    { 60, 1}, { 60, 0}, { 60, 1}, { 60, 0}, { 60, 1}, {  0, 0}      /* S 结束 */
+    { 60, 1}, { 60, 0}, { 60, 1}, { 60, 0}, { 60, 1}                /* S */
 };
 
 #define SOS_LEN      (sizeof(SOS_SEQ) / sizeof(SOS_SEQ[0]))
 
 static uint8_t  s_sos_idx  = 0;
-static uint32_t s_sos_next = 0;
+static uint16_t s_sos_left = 0;     /* 当前这一步还剩多少毫秒 */
 
-/* 开始播放一轮（重复调用不会叠加） */
-static void SOS_PlayOnce(void)
+static void SOS_Start(void)
 {
-    if (s_sos_run)
-    {
-        return;
-    }
     s_sos_idx  = 0;
-    s_sos_next = s_now;
+    s_sos_left = 0;
     s_sos_run  = 1;
     BEEP_OFF();
 }
 
-/* 每 1ms 调一次：按表推进，播完自动关蜂鸣器 */
-static void SOS_Tick(void)
+/* 在 SysTick 中断里每 1ms 调一次：按表推进，播完自动关蜂鸣器 */
+static void SOS_Tick_ISR(void)
 {
-    if ((int32_t)(s_now - s_sos_next) < 0)              /* 还没到下一步的时间 */
+    if (s_sos_left > 0)
     {
+        s_sos_left--;
         return;
     }
 
@@ -290,120 +335,125 @@ static void SOS_Tick(void)
         BEEP_OFF();
     }
 
-    s_sos_next = s_now + SOS_SEQ[s_sos_idx].ms;
+    s_sos_left = SOS_SEQ[s_sos_idx].ms;
     s_sos_idx++;
 }
 
-/* ======================= 按键扫描 ======================= */
-/* 每 10ms 调用一次。
- * 规则：连续 3 次（30ms）读到同一电平才认为电平真的变了，
- *       只有"松开(0) -> 按下(1)"这一下才动作，按住不放不会重复触发。
- * 板上按键是 4.7K 下拉 + 按下接 3V3，所以松开读 0、按下读 1。 */
-static uint8_t s_k1_prev   = 0;        /* 上一次采样值 */
-static uint8_t s_k1_stable = 0;        /* 已确认的稳定电平 */
-static uint8_t s_k1_cnt    = 0;
-static uint8_t s_k2_prev   = 0;
-static uint8_t s_k2_stable = 0;
-static uint8_t s_k2_cnt    = 0;
-
-/* 上电时用当前电平做初始值：若引脚本来就是高，也不会误触发一次 */
-static void Key_State_Init(void)
+/* ======================= 按键消抖（在 SysTick 中断里做） ======================= */
+/* 流程：EXTI 捕获到上升沿 -> 屏蔽该线 -> 15ms 后回读电平
+ *       仍为高 => 确认按下，执行动作
+ *       重新开放 EXTI，等下一次上升沿（必须先松手，所以按住不放不会连发） */
+static void Key_Tick_ISR(void)
 {
-    s_k1_stable = GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN);
-    s_k1_prev   = s_k1_stable;
-    s_k1_cnt    = 0;
-
-    s_k2_stable = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN);
-    s_k2_prev   = s_k2_stable;
-    s_k2_cnt    = 0;
-}
-
-static void Key_Scan(void)
-{
-    uint8_t k1 = GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN);
-    uint8_t k2 = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN);
-
     /* ---------- K1：七彩灯开 / 关 ---------- */
-    if (k1 != s_k1_prev)
+    if (s_k1.pend)
     {
-        s_k1_prev = k1;
-        s_k1_cnt  = 0;
-    }
-    else if (s_k1_cnt < KEY_DEBOUNCE)
-    {
-        s_k1_cnt++;
-    }
-
-    if ((s_k1_cnt >= KEY_DEBOUNCE) && (s_k1_stable != k1))
-    {
-        s_k1_stable = k1;
-        if (k1 == 1)                                     /* 松 -> 按：切一次 */
+        if (s_k1.cnt > 0)
         {
-            s_rgb_run = (uint8_t)(!s_rgb_run);
-            if (s_rgb_run)
+            s_k1.cnt--;
+        }
+        if (s_k1.cnt == 0)
+        {
+            s_k1.pend = 0;
+
+            if (GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN))     /* 仍是高 -> 确认按下 */
             {
-                RGB_Restart();
+                s_rgb_run = (uint8_t)(!s_rgb_run);
+                if (s_rgb_run)
+                {
+                    RGB_Restart();
+                }
+                else
+                {
+                    RGB_AllOff();
+                }
             }
-            else
-            {
-                RGB_AllOff();
-            }
+
+            EXTI_ClearITPendingBit(KEY1_EXTI_LINE);
+            EXTI->IMR |= (uint32_t)KEY1_EXTI_LINE;              /* 重新开放中断 */
         }
     }
 
     /* ---------- K2：播一轮短 SOS ---------- */
-    if (k2 != s_k2_prev)
+    if (s_k2.pend)
     {
-        s_k2_prev = k2;
-        s_k2_cnt  = 0;
+        if (s_k2.cnt > 0)
+        {
+            s_k2.cnt--;
+        }
+        if (s_k2.cnt == 0)
+        {
+            s_k2.pend = 0;
+
+            if (GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN))     /* 仍是高 -> 确认按下 */
+            {
+                SOS_Start();
+            }
+
+            EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
+            EXTI->IMR |= (uint32_t)KEY2_EXTI_LINE;
+        }
     }
-    else if (s_k2_cnt < KEY_DEBOUNCE)
+}
+
+/* ======================= 中断服务函数 ======================= */
+
+/* K1：PA0 上升沿 */
+void EXTI0_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(KEY1_EXTI_LINE) != RESET)
     {
-        s_k2_cnt++;
+        EXTI->IMR &= ~(uint32_t)KEY1_EXTI_LINE;             /* 先屏蔽，消抖期间不再进中断 */
+        EXTI_ClearITPendingBit(KEY1_EXTI_LINE);
+        s_k1.cnt  = KEY_DEBOUNCE_MS;
+        s_k1.pend = 1;
+    }
+}
+
+/* K2：PC13 上升沿（与 EXTI10~15 共用中断） */
+void EXTI15_10_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(KEY2_EXTI_LINE) != RESET)
+    {
+        EXTI->IMR &= ~(uint32_t)KEY2_EXTI_LINE;
+        EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
+        s_k2.cnt  = KEY_DEBOUNCE_MS;
+        s_k2.pend = 1;
+    }
+}
+
+/* SysTick：1ms 一次，系统的所有节拍都在这里推进 */
+void SysTick_Handler(void)
+{
+    s_ms++;                                                 /* 系统时基 */
+
+    Key_Tick_ISR();                                         /* 按键消抖与动作 */
+
+    if (s_rgb_run)
+    {
+        RGB_Tick_ISR();                                     /* 七彩过渡 */
     }
 
-    if ((s_k2_cnt >= KEY_DEBOUNCE) && (s_k2_stable != k2))
+    if (s_sos_run)
     {
-        s_k2_stable = k2;
-        if (k2 == 1)                                     /* 松 -> 按：播一轮 */
-        {
-            SOS_PlayOnce();
-        }
+        SOS_Tick_ISR();                                     /* SOS 节奏 */
     }
 }
 
 /* ======================= 主函数 ======================= */
 int main(void)
 {
-    KEY_GPIO_Init();
-    BEEP_GPIO_Init();
+    BEEP_GPIO_Init();                   /* 先把蜂鸣器拉低，上电静音 */
     RGB_PWM_Init();
-
-    SysTick_Init_1ms();                 /* 节拍定时器只配一次 */
-
     RGB_AllOff();
-    BEEP_OFF();                         /* 上电不响，静音待命 */
 
-    Key_State_Init();                   /* 记录按键上电时的电平 */
+    KEY_EXTI_Init();                    /* 按键 + EXTI + NVIC */
+    SysTick_Init_1ms_IT();              /* 1ms 中断时基，最后再开 */
 
     while (1)
     {
-        SysTick_1ms_Wait();                 /* 主循环 1ms 一拍 */
-        s_now++;
-
-        if ((s_now % KEY_SCAN_MS) == 0)     /* 每 10ms 扫一次按键 */
-        {
-            Key_Scan();
-        }
-
-        if (s_rgb_run)
-        {
-            RGB_Tick();
-        }
-
-        if (s_sos_run)
-        {
-            SOS_Tick();
-        }
+        __WFI();                        /* 全部工作在中断里完成，主循环睡眠 */
     }
 }
+
+/*********************************************END OF FILE**********************/
