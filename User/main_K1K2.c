@@ -199,7 +199,7 @@ static void RGB_PWM_Init(void)
     oc.TIM_OCMode      = TIM_OCMode_PWM1;
     oc.TIM_OutputState = TIM_OutputState_Enable;
     oc.TIM_OCPolarity  = TIM_OCPolarity_High;
-    oc.TIM_Pulse       = PWM_TOP;                        /* 初始占空比 100% -> 共阳极灯灭 */
+    oc.TIM_Pulse       = PWM_TOP + 1;                     /* 初始 CCR=256 > ARR -> 恒高 -> 灯全灭 */
     TIM_OC2Init(TIM3, &oc);                              /* CH2 -> PB5 -> R */
     TIM_OC3Init(TIM3, &oc);                              /* CH3 -> PB0 -> G */
     TIM_OC4Init(TIM3, &oc);                              /* CH4 -> PB1 -> B */
@@ -228,12 +228,14 @@ static uint8_t  s_col_idx  = 0;
 static uint8_t  s_step     = 0;
 static uint8_t  s_step_cnt = 0;     /* 30ms 计数（1ms 中断里累加） */
 
-/* 共阳极（D3 公共端接 3V3）：CCR 越大 -> 高电平越久 -> 越暗，所以取反 */
+/* 共阳极（D3 公共端接 3V3）：引脚低电平点亮，所以 CCR 要取反。
+ * 注意：ARR = 255 时 CCR = 255 每个周期还剩 1/256 的低电平（灯会微亮），
+ * 所以灭灯要写 CCR = 256（大于 ARR -> 恒高 -> 真正全灭）。 */
 static void RGB_SetLevel(uint8_t r, uint8_t g, uint8_t b)
 {
-    TIM3->CCR2 = (uint16_t)(PWM_TOP - r);
-    TIM3->CCR3 = (uint16_t)(PWM_TOP - g);
-    TIM3->CCR4 = (uint16_t)(PWM_TOP - b);
+    TIM3->CCR2 = (uint16_t)(PWM_TOP + 1 - r);
+    TIM3->CCR3 = (uint16_t)(PWM_TOP + 1 - g);
+    TIM3->CCR4 = (uint16_t)(PWM_TOP + 1 - b);
 }
 
 static void RGB_AllOff(void)
@@ -510,10 +512,67 @@ static void DBG_PutU(uint32_t v)
 }
 #endif
 
+/* ======================= LED 硬件自检（临时排查用） ======================= */
+#define LED_SELFTEST        0           /* 1 = 上电只跑彩灯自检，0 = 正常程序 */
+
+#if LED_SELFTEST
+static void SELFTEST_Delay(uint32_t ms)
+{
+    volatile uint32_t n;
+    while (ms--)
+    {
+        for (n = 0; n < 6000; n++)
+        {
+        }
+    }
+}
+
+static void SELFTEST_Pins(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    gpio.GPIO_Pin   = RGB_R_PIN | RGB_G_PIN | RGB_B_PIN;
+    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;                        /* 绕开定时器，直接拉电平 */
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(RGB_PORT, &gpio);
+    GPIO_SetBits(RGB_PORT, RGB_R_PIN | RGB_G_PIN | RGB_B_PIN);
+}
+
+/* 依次：只有R低 / 只有G低 / 只有B低 / 全高 / 全低，每个 1.5 秒
+ * 第二轮排查：改成走 TIM3 的 PWM 通道（CCR），看 PWM 输出到底有没有到引脚 */
+static void SELFTEST_Run(void)
+{
+    for (;;)
+    {
+        TIM3->CCR2 = 0;   TIM3->CCR3 = 255; TIM3->CCR4 = 255;   /* 只 R 亮 */
+        SELFTEST_Delay(1500);
+
+        TIM3->CCR2 = 255; TIM3->CCR3 = 0;   TIM3->CCR4 = 255;   /* 只 G 亮 */
+        SELFTEST_Delay(1500);
+
+        TIM3->CCR2 = 255; TIM3->CCR3 = 255; TIM3->CCR4 = 0;     /* 只 B 亮 */
+        SELFTEST_Delay(1500);
+
+        TIM3->CCR2 = 255; TIM3->CCR3 = 255; TIM3->CCR4 = 255;   /* 全高 -> 灭 */
+        SELFTEST_Delay(1500);
+
+        TIM3->CCR2 = 0;   TIM3->CCR3 = 0;   TIM3->CCR4 = 0;     /* 全低 -> 全亮 */
+        SELFTEST_Delay(1500);
+    }
+}
+#endif
+
 /* ======================= 主函数 ======================= */
 int main(void)
 {
     BEEP_GPIO_Init();                   /* 先把蜂鸣器拉低，上电静音 */
+
+#if LED_SELFTEST
+    RGB_PWM_Init();                     /* 自检走 PWM 通道 */
+    SELFTEST_Run();
+#endif
+
     RGB_PWM_Init();
     RGB_AllOff();
 
