@@ -9,7 +9,10 @@
  *      0 / off    —— 全部关闭
  *      ? / help   —— 打印指令表
  *      status     —— 查询状态
- *    板子每执行一条都会回一行结果，例如 RGB:ON / SOS:PLAY / SOS:DONE
+ *      echo       —— 回显 开 / 关 切换
+ *    回显：收到一个 char 就原样发回一个 char（逐字符，默认开启），
+ *          串口助手发什么就回来什么，跟本地打字一样
+ *    每条指令后面要带回车（串口助手勾"发送新行"）
  *
  *    按键仍然保留（可不用）：
  *      K1 (PA0)  —— 七彩灯开 / 关
@@ -394,6 +397,8 @@ static volatile uint8_t s_rx_tail = 0;      /* 主循环读 */
 static char    s_line[CMD_MAX];
 static uint8_t s_line_len = 0;
 
+static uint8_t s_echo_on   = 1;     /* 1 = 回显开启（默认开）：收到什么原样发回什么 */
+
 static void UART_GPIO_Init(void)
 {
     GPIO_InitTypeDef  gpio;
@@ -430,20 +435,29 @@ static void UART_GPIO_Init(void)
     USART_Cmd(USART1, ENABLE);
 }
 
-/* USART1 中断：只把收到的字节塞进环形缓冲，解析全放主循环，避免中断里耗时 */
+/* USART1 中断：收到一个 char 就原样回一个 char（回显），同时塞进环形缓冲给主循环解析 */
 void USART1_IRQHandler(void)
 {
     uint8_t next;
 
     if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET)
     {
-        uint8_t c = (uint8_t)(USART_ReceiveData(USART1) & 0xFF);
+        char ch = (char)(USART_ReceiveData(USART1) & 0xFF);
         USART_ClearITPendingBit(USART1, USART_IT_RXNE);
+
+        /* ---- 逐字符回显：收到什么 char 就发回什么 char ---- */
+        if (s_echo_on)
+        {
+            while ((USART1->SR & USART_FLAG_TXE) == 0)
+            {
+            }
+            USART1->DR = (uint16_t)(uint8_t)ch;
+        }
 
         next = (uint8_t)((s_rx_head + 1) % UART_RX_SIZE);
         if (next != s_rx_tail)                          /* 缓冲满了就丢新字节，不覆盖旧数据 */
         {
-            s_rx_buf[s_rx_head] = c;
+            s_rx_buf[s_rx_head] = (uint8_t)ch;
             s_rx_head = next;
         }
     }
@@ -511,7 +525,6 @@ static uint8_t StrEq(const char *a, const char *b)
     return (uint8_t)(*a == 0 && *b == 0);
 }
 
-/* 执行一条指令（cmd 一定是 '\0' 结尾的可写缓冲区） */
 static void CMD_Exec(char *cmd)
 {
     char *p;
@@ -551,7 +564,7 @@ static void CMD_Exec(char *cmd)
     }
     else if (StrEq(cmd, "?") || StrEq(cmd, "help"))
     {
-        UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status\r\n");
+        UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status echo\r\n");
     }
     else if (StrEq(cmd, "status"))
     {
@@ -559,15 +572,40 @@ static void CMD_Exec(char *cmd)
         UART_PutU(s_rgb_run);
         UART_Puts(" SOS=");
         UART_PutU(s_sos_run);
+        UART_Puts(" ECHO=");
+        UART_PutU(s_echo_on);
         UART_Puts("\r\n");
     }
-    else if (cmd[0] != 0)
+    else if (StrEq(cmd, "echo") || StrEq(cmd, "echoon") ||
+             StrEq(cmd, "echo on") || StrEq(cmd, "echooff") ||
+             StrEq(cmd, "echo off"))
     {
-        UART_Puts("ERR\r\n");
+        if (StrEq(cmd, "echo") || StrEq(cmd, "echo on") || StrEq(cmd, "echoon"))
+        {
+            s_echo_on = (uint8_t)(!s_echo_on);          /* echo：单纯切换 */
+            if (StrEq(cmd, "echoon") || StrEq(cmd, "echo on"))
+            {
+                s_echo_on = 1;                          /* 明确要求开 */
+            }
+        }
+        else
+        {
+            s_echo_on = 0;                              /* 明确要求关 */
+        }
+
+        UART_Puts("\r\n");
+        if (s_echo_on)
+        {
+        }
+        UART_Puts(s_echo_on ? "ECHO:ON\r\n" : "ECHO:OFF\r\n");
+    }
+    else
+    {
+        /* 不是指令就不回话：回显模式下发什么就回什么，别插一行 ERR 添乱 */
     }
 }
 
-/* 主循环里每 1ms 调一次：把缓冲里的字节拼成指令 */
+/* 主循环里每 1ms 调一次：把缓冲里的 char 拼成一条指令（回显已经在中断里做完了） */
 static void CMD_Poll(void)
 {
     uint8_t c;
@@ -583,16 +621,16 @@ static void CMD_Poll(void)
                 CMD_Exec(s_line);
             }
         }
-        else if (s_line_len == 0 &&
-                 (c == '1' || c == '2' || c == '0' || c == '?'))
-        {
-            s_line[0] = (char)c;                        /* 单字符指令：立即执行 */
-            s_line[1] = 0;
-            CMD_Exec(s_line);
-        }
         else if (s_line_len < CMD_MAX - 1)
         {
-            s_line[s_line_len++] = (char)c;
+            char ch = (char)c;
+
+            if (ch >= 'A' && ch <= 'Z')                 /* 统一存小写，方便整词比对 */
+            {
+                ch = (char)(ch - 'A' + 'a');
+            }
+            s_line[s_line_len++] = ch;
+            s_line[s_line_len]   = 0;
         }
         else
         {
@@ -617,7 +655,7 @@ int main(void)
 
     UART_GPIO_Init();                   /* 串口：PA9/PA10，115200 */
     UART_Puts("\r\nSTM32F103 UART READY\r\n");
-    UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status\r\n");
+    UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status echo\r\n");
 
     while (1)
     {
