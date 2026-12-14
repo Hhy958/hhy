@@ -10,8 +10,9 @@
  *      ? / help   —— 打印指令表
  *      status     —— 查询状态
  *      echo       —— 回显 开 / 关 切换
- *    回显：收到一个 char 就原样发回一个 char（逐字符，默认开启），
- *          串口助手发什么就回来什么，跟本地打字一样
+ *    回显：按"帧"来算，一帧只回最后一个字符（默认开启）
+ *          串口助手发 123 -> 只回来 1 个字符 '3'；发 234 -> 只回来 '4'
+ *          帧的分界是"连续 30ms 没有新字节"，所以发完等一下就能看到
  *    上电：板子主动发一段提示（=== STM32F103 USART1 RXNE interrupt echo ===），
  *          串口助手开得晚也没关系，会每秒补一句 Ready. 直到你发第一个字符
  *    每条指令后面要带回车（串口助手勾"发送新行"）
@@ -399,7 +400,13 @@ static volatile uint8_t s_rx_tail = 0;      /* 主循环读 */
 static char    s_line[CMD_MAX];
 static uint8_t s_line_len = 0;
 
-static uint8_t s_echo_on   = 1;     /* 1 = 回显开启（默认开）：收到什么原样发回什么 */
+/* 一帧 = 连续收到的一串字符，中间不断开超过 FRAME_GAP_MS 毫秒 */
+#define FRAME_GAP_MS   30
+static uint8_t s_rx_idle    = 0;    /* 距上一次收到字节过了几毫秒 */
+static uint8_t s_frame_any  = 0;    /* 这一帧里有没有收到过字节 */
+static char    s_last_ch    = 0;    /* 这一帧最后一个可见字符（丢掉 \r \n） */
+
+static uint8_t s_echo_on   = 1;     /* 1 = 回显开启（默认开）：每帧只回最后一个字符 */
 
 static void UART_GPIO_Init(void)
 {
@@ -437,7 +444,8 @@ static void UART_GPIO_Init(void)
     USART_Cmd(USART1, ENABLE);
 }
 
-/* USART1 中断：收到一个 char 就原样回一个 char（回显），同时塞进环形缓冲给主循环解析 */
+/* USART1 中断：只收字节、塞进环形缓冲；回显放到主循环做，
+   否则中断回发和主循环回指令会抢同一个 DR，字节会互相覆盖（实测出现过 "1\rR\nGB:ON"） */
 void USART1_IRQHandler(void)
 {
     uint8_t next;
@@ -446,15 +454,6 @@ void USART1_IRQHandler(void)
     {
         char ch = (char)(USART_ReceiveData(USART1) & 0xFF);
         USART_ClearITPendingBit(USART1, USART_IT_RXNE);
-
-        /* ---- 逐字符回显：收到什么 char 就发回什么 char ---- */
-        if (s_echo_on)
-        {
-            while ((USART1->SR & USART_FLAG_TXE) == 0)
-            {
-            }
-            USART1->DR = (uint16_t)(uint8_t)ch;
-        }
 
         next = (uint8_t)((s_rx_head + 1) % UART_RX_SIZE);
         if (next != s_rx_tail)                          /* 缓冲满了就丢新字节，不覆盖旧数据 */
@@ -511,12 +510,6 @@ static uint8_t UART_GetC(uint8_t *c)
     *c = s_rx_buf[s_rx_tail];
     s_rx_tail = (uint8_t)((s_rx_tail + 1) % UART_RX_SIZE);
     return 1;
-}
-
-/* 只看有没有收到字节，不取走数据 */
-static uint8_t UART_RxPending(void)
-{
-    return (uint8_t)(s_rx_head != s_rx_tail);
 }
 
 static uint8_t StrEq(const char *a, const char *b)
@@ -602,9 +595,6 @@ static void CMD_Exec(char *cmd)
         }
 
         UART_Puts("\r\n");
-        if (s_echo_on)
-        {
-        }
         UART_Puts(s_echo_on ? "ECHO:ON\r\n" : "ECHO:OFF\r\n");
     }
     else
@@ -613,27 +603,57 @@ static void CMD_Exec(char *cmd)
     }
 }
 
-/* 主循环里每 1ms 调一次：把缓冲里的 char 拼成一条指令（回显已经在中断里做完了） */
+/* 把攒好的一行拿去执行 */
+static void CMD_ExecLine(void)
+{
+    if (s_line_len > 0)
+    {
+        s_line[s_line_len] = 0;
+        s_line_len = 0;
+        CMD_Exec(s_line);
+    }
+}
+
+/* 一帧收完：只回这一帧的最后一个字符，指令照常执行 */
+static void CMD_FrameEnd(void)
+{
+    s_frame_any = 0;
+    s_rx_idle   = 0;
+
+    if (s_echo_on && s_last_ch != 0)
+    {
+        UART_PutC(s_last_ch);                       /* 只输出一个字符 */
+    }
+    s_last_ch = 0;
+
+    CMD_ExecLine();
+}
+
+/* 主循环里每 1ms 调一次：收字节 -> 判帧 -> 回最后一个字符 */
 static void CMD_Poll(void)
 {
     uint8_t c;
 
     while (UART_GetC(&c))
     {
-        if (c == '\r' || c == '\n')                     /* 回车 / 换行 = 一条指令结束 */
+        s_rx_idle   = 0;
+        s_frame_any = 1;
+
+        if (c != '\r' && c != '\n')                 /* 只记可见字符 */
         {
-            if (s_line_len > 0)
-            {
-                s_line[s_line_len] = 0;
-                s_line_len = 0;
-                CMD_Exec(s_line);
-            }
+            s_last_ch = (char)c;
         }
-        else if (s_line_len < CMD_MAX - 1)
+
+        if (c == '\r' || c == '\n')
+        {
+            continue;                               /* 换行不算内容，等 30ms 静默判帧结束 */
+        }
+
+        if (s_line_len < CMD_MAX - 1)
         {
             char ch = (char)c;
 
-            if (ch >= 'A' && ch <= 'Z')                 /* 统一存小写，方便整词比对 */
+            if (ch >= 'A' && ch <= 'Z')             /* 统一存小写，方便整词比对 */
             {
                 ch = (char)(ch - 'A' + 'a');
             }
@@ -642,7 +662,16 @@ static void CMD_Poll(void)
         }
         else
         {
-            s_line_len = 0;                             /* 太长，丢掉这一行 */
+            s_line_len = 0;                         /* 太长，丢掉这一行 */
+        }
+    }
+
+    if (s_frame_any)
+    {
+        s_rx_idle++;
+        if (s_rx_idle >= FRAME_GAP_MS)              /* 30ms 没新字节 = 这一帧结束了 */
+        {
+            CMD_FrameEnd();
         }
     }
 }
@@ -663,13 +692,11 @@ int main(void)
 
     UART_GPIO_Init();                   /* 串口：PA9/PA10，115200 */
 
-    /* ---- 上电主动打招呼：串口助手经常比板子晚开，所以先等 300ms，
-            再每秒补发一次 "Ready."，直到收到第一个字符为止（最多 10 次）---- */
+    /* ---- 上电主动打招呼：只发一次，不再重复 ---- */
     {
-        uint8_t i;
         uint16_t d;
 
-        for (d = 0; d < 300; d++)                   /* 给电脑端一点枚举时间 */
+        for (d = 0; d < 500; d++)                   /* 等电脑端把串口打开 */
         {
             SysTick_1ms_Wait();
         }
@@ -677,19 +704,6 @@ int main(void)
         UART_Puts("\r\n=== STM32F103 USART1 RXNE interrupt echo ===\r\n");
         UART_Puts("Baud 115200 8-N-1. Type a char, MCU echoes it.\r\n");
         UART_Puts("Ready.\r\n");
-
-        for (i = 0; i < 3; i++)                     /* 还没人发数据就再提示两次 */
-        {
-            for (d = 0; d < 1000; d++)
-            {
-                SysTick_1ms_Wait();
-            }
-            if (UART_RxPending())
-            {
-                break;                              /* 已经有人发字符了，不打扰 */
-            }
-            UART_Puts("Ready.\r\n");
-        }
     }
 
     while (1)
