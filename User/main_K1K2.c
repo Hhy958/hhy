@@ -20,7 +20,7 @@
  *    RGB  : PB5 = TIM3_CH2（部分重映射）→ R
  *           PB0 = TIM3_CH3             → G
  *           PB1 = TIM3_CH4             → B
- *           共阳极接 3.3V，GPIO 输出低电平才点亮 → CCR 越大越暗
+ *           共阳极：D3 的公共端接 3V3，引脚拉低才点亮，所以 CCR = 255-亮度
  *
  *    BEEP : PA8 —— 实测高电平鸣响（PA8 输出高 -> 三极管导通 -> 响）
  *
@@ -34,6 +34,8 @@
  *                      按键去抖改为"稳定电平变化"，按住不放不会连发
  *    V2.0  2026-12-14  改为中断驱动：SysTick 1ms 时基 + EXTI 外部中断按键，
  *                      主循环只 WFI 休眠，不再用任何阻塞延时
+ *    V2.1  2026-12-14  RGB 极性修正：D3 公共端接 3V3 为共阳极，引脚拉低点亮，
+ *                      CCR 用 255-亮度 反相计算，上电 CCR=255 灯全灭
  ******************************************************************************/
 
 #include "stm32f10x.h"
@@ -196,8 +198,8 @@ static void RGB_PWM_Init(void)
 
     oc.TIM_OCMode      = TIM_OCMode_PWM1;
     oc.TIM_OutputState = TIM_OutputState_Enable;
-    oc.TIM_OCPolarity  = TIM_OCPolarity_High;            /* 高电平有效，配合下面反相计算 */
-    oc.TIM_Pulse       = PWM_TOP;                        /* 初始占空比 100% -> 灯灭 */
+    oc.TIM_OCPolarity  = TIM_OCPolarity_High;
+    oc.TIM_Pulse       = PWM_TOP;                        /* 初始占空比 100% -> 共阳极灯灭 */
     TIM_OC2Init(TIM3, &oc);                              /* CH2 -> PB5 -> R */
     TIM_OC3Init(TIM3, &oc);                              /* CH3 -> PB0 -> G */
     TIM_OC4Init(TIM3, &oc);                              /* CH4 -> PB1 -> B */
@@ -226,7 +228,7 @@ static uint8_t  s_col_idx  = 0;
 static uint8_t  s_step     = 0;
 static uint8_t  s_step_cnt = 0;     /* 30ms 计数（1ms 中断里累加） */
 
-/* 共阳极：写入的 CCR 越大，灯越暗 */
+/* 共阳极（D3 公共端接 3V3）：CCR 越大 -> 高电平越久 -> 越暗，所以取反 */
 static void RGB_SetLevel(uint8_t r, uint8_t g, uint8_t b)
 {
     TIM3->CCR2 = (uint16_t)(PWM_TOP - r);
@@ -440,6 +442,74 @@ void SysTick_Handler(void)
     }
 }
 
+/* ======================= 串口调试输出（USART1: PA9=TX, PA10=RX, 115200） ======================= */
+#define DBG_UART            0       /* 1 = 打开串口调试输出，0 = 关闭（正式使用关掉，释放 PA9/PA10） */
+
+#if DBG_UART
+static void DBG_UART_Init(void)
+{
+    GPIO_InitTypeDef gpio;
+    USART_InitTypeDef usart;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_USART1, ENABLE);
+
+    gpio.GPIO_Pin   = GPIO_Pin_9;                       /* TX */
+    gpio.GPIO_Mode  = GPIO_Mode_AF_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &gpio);
+
+    gpio.GPIO_Pin   = GPIO_Pin_10;                      /* RX */
+    gpio.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
+    GPIO_Init(GPIOA, &gpio);
+
+    usart.USART_BaudRate            = 115200;
+    usart.USART_WordLength          = USART_WordLength_8b;
+    usart.USART_StopBits            = USART_StopBits_1;
+    usart.USART_Parity              = USART_Parity_No;
+    usart.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    usart.USART_Mode                = USART_Mode_Tx;
+    USART_Init(USART1, &usart);
+    USART_Cmd(USART1, ENABLE);
+}
+
+static void DBG_PutC(char c)
+{
+    while ((USART1->SR & 0x00000080) == 0)
+    {
+    }
+    USART1->DR = (uint16_t)c;
+}
+
+static void DBG_Puts(const char *s)
+{
+    while (*s)
+    {
+        DBG_PutC(*s++);
+    }
+}
+
+static void DBG_PutU(uint32_t v)
+{
+    char buf[12];
+    int  i = 0;
+
+    if (v == 0)
+    {
+        DBG_PutC('0');
+        return;
+    }
+    while (v > 0 && i < 11)
+    {
+        buf[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i-- > 0)
+    {
+        DBG_PutC(buf[i]);
+    }
+}
+#endif
+
 /* ======================= 主函数 ======================= */
 int main(void)
 {
@@ -448,11 +518,41 @@ int main(void)
     RGB_AllOff();
 
     KEY_EXTI_Init();                    /* 按键 + EXTI + NVIC */
+#if DBG_UART
+    DBG_UART_Init();
+#endif
     SysTick_Init_1ms_IT();              /* 1ms 中断时基，最后再开 */
 
     while (1)
     {
-        __WFI();                        /* 全部工作在中断里完成，主循环睡眠 */
+#if DBG_UART
+        {
+            static uint32_t dbg_last = 0;
+            if ((uint32_t)(s_ms - dbg_last) >= 500)
+            {
+                dbg_last = s_ms;
+                DBG_Puts("t=");     DBG_PutU(s_ms);
+                DBG_Puts(" CNT=");   DBG_PutU(TIM3->CNT);
+                DBG_Puts(" PSC=");   DBG_PutU(TIM3->PSC);
+                DBG_Puts(" ARR=");   DBG_PutU(TIM3->ARR);
+                DBG_Puts(" CR1=");   DBG_PutU(TIM3->CR1);
+                DBG_Puts(" CFGR=");  DBG_PutU(RCC->CFGR);
+                DBG_Puts(" CCR=");  DBG_PutU(TIM3->CCR2);
+                DBG_PutC(',');      DBG_PutU(TIM3->CCR3);
+                DBG_PutC(',');      DBG_PutU(TIM3->CCR4);
+                DBG_Puts(" K1=");   DBG_PutU(GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN));
+                DBG_Puts(" K2=");   DBG_PutU(GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN));
+                DBG_Puts(" RGB=");  DBG_PutU(s_rgb_run);
+                DBG_Puts(" SOS=");  DBG_PutU(s_sos_run);
+                DBG_Puts(" MAPR="); DBG_PutU(AFIO->MAPR);
+                DBG_Puts(" CRL=");  DBG_PutU(GPIOB->CRL);
+                DBG_Puts(" ODR=");  DBG_PutU(GPIOB->ODR);
+                DBG_Puts(" IDR=");  DBG_PutU(GPIOB->IDR);
+                DBG_Puts("\r\n");
+            }
+        }
+#endif
+        __WFI();                        /* 其余时间睡眠，靠中断唤醒 */
     }
 }
 
