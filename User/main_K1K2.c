@@ -12,6 +12,8 @@
  *      echo       —— 回显 开 / 关 切换
  *    回显：收到一个 char 就原样发回一个 char（逐字符，默认开启），
  *          串口助手发什么就回来什么，跟本地打字一样
+ *    上电：板子主动发一段提示（=== STM32F103 USART1 RXNE interrupt echo ===），
+ *          串口助手开得晚也没关系，会每秒补一句 Ready. 直到你发第一个字符
  *    每条指令后面要带回车（串口助手勾"发送新行"）
  *
  *    按键仍然保留（可不用）：
@@ -511,6 +513,12 @@ static uint8_t UART_GetC(uint8_t *c)
     return 1;
 }
 
+/* 只看有没有收到字节，不取走数据 */
+static uint8_t UART_RxPending(void)
+{
+    return (uint8_t)(s_rx_head != s_rx_tail);
+}
+
 static uint8_t StrEq(const char *a, const char *b)
 {
     while (*a != 0 && *b != 0)
@@ -654,8 +662,35 @@ int main(void)
     Key_State_Init();                   /* 记录按键上电时的电平 */
 
     UART_GPIO_Init();                   /* 串口：PA9/PA10，115200 */
-    UART_Puts("\r\nSTM32F103 UART READY\r\n");
-    UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status echo\r\n");
+
+    /* ---- 上电主动打招呼：串口助手经常比板子晚开，所以先等 300ms，
+            再每秒补发一次 "Ready."，直到收到第一个字符为止（最多 10 次）---- */
+    {
+        uint8_t i;
+        uint16_t d;
+
+        for (d = 0; d < 300; d++)                   /* 给电脑端一点枚举时间 */
+        {
+            SysTick_1ms_Wait();
+        }
+
+        UART_Puts("\r\n=== STM32F103 USART1 RXNE interrupt echo ===\r\n");
+        UART_Puts("Baud 115200 8-N-1. Type a char, MCU echoes it.\r\n");
+        UART_Puts("Ready.\r\n");
+
+        for (i = 0; i < 3; i++)                     /* 还没人发数据就再提示两次 */
+        {
+            for (d = 0; d < 1000; d++)
+            {
+                SysTick_1ms_Wait();
+            }
+            if (UART_RxPending())
+            {
+                break;                              /* 已经有人发字符了，不打扰 */
+            }
+            UART_Puts("Ready.\r\n");
+        }
+    }
 
     while (1)
     {
