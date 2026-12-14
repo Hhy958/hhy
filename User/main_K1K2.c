@@ -1,12 +1,19 @@
 /******************************************************************************
- * 文件名 : main_K1K2.c（循环版：主循环轮询按键 + 阻塞延时；中断版见 main_TWO.K1K2.c）
+ * 文件名 : main_K1K2.c（串口通信版：USART1 收发指令控制七彩灯 / SOS 蜂鸣）
  * 芯片   : STM32F103VET6（野火指南者）
  *
  * 功能   :
- *    K1 (PA0)  —— 按一次：七彩灯开始彩虹渐变；再按一次：关灯
- *    K2 (PC13) —— 按一次：蜂鸣器播放"一轮"短 SOS（约 1.6 秒），播完自动停
- *                 不按就完全不响，不需要再按一次去停
- *    两个按键都是"按一次动一次"，按住不放不会连发
+ *    串口指令（USART1，PA9=TX / PA10=RX，115200 8N1）
+ *      1 / rgb    —— 七彩灯 开 / 关（同 K1）
+ *      2 / sos    —— 播一轮短 SOS（同 K2）
+ *      0 / off    —— 全部关闭
+ *      ? / help   —— 打印指令表
+ *      status     —— 查询状态
+ *    板子每执行一条都会回一行结果，例如 RGB:ON / SOS:PLAY / SOS:DONE
+ *
+ *    按键仍然保留（可不用）：
+ *      K1 (PA0)  —— 七彩灯开 / 关
+ *      K2 (PC13) —— 播一轮短 SOS（约 1.6 秒），播完自动停
  *
  * 硬件连接（依据《野火_指南者原理图_2020-05-06》）：
  *    RGB  : PB5 = TIM3_CH2（部分重映射）→ R
@@ -61,6 +68,8 @@
 static uint32_t s_now      = 0;         /* 毫秒计时，主循环里累加 */
 static uint8_t  s_rgb_run  = 0;         /* 七彩灯：1 = 正在跑 */
 static uint8_t  s_sos_run  = 0;         /* SOS   ：1 = 正在响（一轮） */
+
+static void UART_Puts(const char *s);   /* 串口发送，实现在文件后半部分 */
 
 /* ======================= 1ms 节拍（轮询 SysTick，不用中断） ======================= */
 /* 注意：SysTick 只初始化一次！
@@ -194,6 +203,20 @@ static void RGB_Restart(void)
     s_rgb_last = s_now;
 }
 
+/* 开 / 关 切换：按键和串口指令共用 */
+static void RGB_Toggle(void)
+{
+    s_rgb_run = (uint8_t)(!s_rgb_run);
+    if (s_rgb_run)
+    {
+        RGB_Restart();
+    }
+    else
+    {
+        RGB_AllOff();
+    }
+}
+
 static void RGB_Tick(void)
 {
     uint8_t  next;
@@ -273,6 +296,7 @@ static void SOS_Tick(void)
     {
         BEEP_OFF();
         s_sos_run = 0;
+        UART_Puts("SOS:DONE\r\n");                      /* 播完回报一声 */
         return;
     }
 
@@ -334,15 +358,7 @@ static void Key_Scan(void)
         s_k1_stable = k1;
         if (k1 == 1)                                     /* 松 -> 按：切一次 */
         {
-            s_rgb_run = (uint8_t)(!s_rgb_run);
-            if (s_rgb_run)
-            {
-                RGB_Restart();
-            }
-            else
-            {
-                RGB_AllOff();
-            }
+            RGB_Toggle();
         }
     }
 
@@ -367,6 +383,224 @@ static void Key_Scan(void)
     }
 }
 
+/* ======================= 串口通信（USART1: PA9=TX / PA10=RX, 115200 8N1） ======================= */
+#define UART_RX_SIZE        64          /* 接收环形缓冲，2 的整数倍最好 */
+#define CMD_MAX             16          /* 单条指令最大长度 */
+
+static volatile uint8_t s_rx_buf[UART_RX_SIZE];
+static volatile uint8_t s_rx_head = 0;      /* 中断里写 */
+static volatile uint8_t s_rx_tail = 0;      /* 主循环读 */
+
+static char    s_line[CMD_MAX];
+static uint8_t s_line_len = 0;
+
+static void UART_GPIO_Init(void)
+{
+    GPIO_InitTypeDef  gpio;
+    USART_InitTypeDef usart;
+    NVIC_InitTypeDef  nvic;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_USART1, ENABLE);
+
+    gpio.GPIO_Pin   = GPIO_Pin_9;                       /* TX */
+    gpio.GPIO_Mode  = GPIO_Mode_AF_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &gpio);
+
+    gpio.GPIO_Pin   = GPIO_Pin_10;                      /* RX */
+    gpio.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
+    GPIO_Init(GPIOA, &gpio);
+
+    usart.USART_BaudRate            = 115200;
+    usart.USART_WordLength          = USART_WordLength_8b;
+    usart.USART_StopBits            = USART_StopBits_1;
+    usart.USART_Parity              = USART_Parity_No;
+    usart.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    usart.USART_Mode                = USART_Mode_Rx | USART_Mode_Tx;
+    USART_Init(USART1, &usart);
+
+    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);      /* 收到一个字节就进中断 */
+
+    nvic.NVIC_IRQChannel                   = USART1_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 1;
+    nvic.NVIC_IRQChannelSubPriority        = 1;
+    nvic.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&nvic);
+
+    USART_Cmd(USART1, ENABLE);
+}
+
+/* USART1 中断：只把收到的字节塞进环形缓冲，解析全放主循环，避免中断里耗时 */
+void USART1_IRQHandler(void)
+{
+    uint8_t next;
+
+    if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET)
+    {
+        uint8_t c = (uint8_t)(USART_ReceiveData(USART1) & 0xFF);
+        USART_ClearITPendingBit(USART1, USART_IT_RXNE);
+
+        next = (uint8_t)((s_rx_head + 1) % UART_RX_SIZE);
+        if (next != s_rx_tail)                          /* 缓冲满了就丢新字节，不覆盖旧数据 */
+        {
+            s_rx_buf[s_rx_head] = c;
+            s_rx_head = next;
+        }
+    }
+}
+
+static void UART_PutC(char c)
+{
+    while ((USART1->SR & USART_FLAG_TXE) == 0)
+    {
+    }
+    USART1->DR = (uint16_t)c;
+}
+
+static void UART_Puts(const char *s)
+{
+    while (*s)
+    {
+        UART_PutC(*s++);
+    }
+}
+
+static void UART_PutU(uint32_t v)
+{
+    char buf[12];
+    int  i = 0;
+
+    if (v == 0)
+    {
+        UART_PutC('0');
+        return;
+    }
+    while (v > 0 && i < 11)
+    {
+        buf[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i-- > 0)
+    {
+        UART_PutC(buf[i]);
+    }
+}
+
+static uint8_t UART_GetC(uint8_t *c)
+{
+    if (s_rx_tail == s_rx_head)
+    {
+        return 0;
+    }
+    *c = s_rx_buf[s_rx_tail];
+    s_rx_tail = (uint8_t)((s_rx_tail + 1) % UART_RX_SIZE);
+    return 1;
+}
+
+static uint8_t StrEq(const char *a, const char *b)
+{
+    while (*a != 0 && *b != 0)
+    {
+        if (*a != *b)
+        {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return (uint8_t)(*a == 0 && *b == 0);
+}
+
+/* 执行一条指令（cmd 一定是 '\0' 结尾的可写缓冲区） */
+static void CMD_Exec(char *cmd)
+{
+    char *p;
+
+    for (p = cmd; *p != 0; p++)                         /* 不区分大小写 */
+    {
+        if (*p >= 'A' && *p <= 'Z')
+        {
+            *p = (char)(*p - 'A' + 'a');
+        }
+    }
+
+    if (StrEq(cmd, "1") || StrEq(cmd, "rgb"))
+    {
+        RGB_Toggle();
+        UART_Puts(s_rgb_run ? "RGB:ON\r\n" : "RGB:OFF\r\n");
+    }
+    else if (StrEq(cmd, "2") || StrEq(cmd, "sos"))
+    {
+        if (s_sos_run)
+        {
+            UART_Puts("SOS:BUSY\r\n");                  /* 上一轮还没播完 */
+        }
+        else
+        {
+            SOS_PlayOnce();
+            UART_Puts("SOS:PLAY\r\n");
+        }
+    }
+    else if (StrEq(cmd, "0") || StrEq(cmd, "off") || StrEq(cmd, "all"))
+    {
+        s_rgb_run = 0;
+        RGB_AllOff();
+        s_sos_run = 0;
+        BEEP_OFF();
+        UART_Puts("ALL:OFF\r\n");
+    }
+    else if (StrEq(cmd, "?") || StrEq(cmd, "help"))
+    {
+        UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status\r\n");
+    }
+    else if (StrEq(cmd, "status"))
+    {
+        UART_Puts("STATUS RGB=");
+        UART_PutU(s_rgb_run);
+        UART_Puts(" SOS=");
+        UART_PutU(s_sos_run);
+        UART_Puts("\r\n");
+    }
+    else if (cmd[0] != 0)
+    {
+        UART_Puts("ERR\r\n");
+    }
+}
+
+/* 主循环里每 1ms 调一次：把缓冲里的字节拼成指令 */
+static void CMD_Poll(void)
+{
+    uint8_t c;
+
+    while (UART_GetC(&c))
+    {
+        if (c == '\r' || c == '\n')                     /* 回车 / 换行 = 一条指令结束 */
+        {
+            if (s_line_len > 0)
+            {
+                s_line[s_line_len] = 0;
+                s_line_len = 0;
+                CMD_Exec(s_line);
+            }
+        }
+        else if (s_line_len == 0 &&
+                 (c == '1' || c == '2' || c == '0' || c == '?'))
+        {
+            s_line[0] = (char)c;                        /* 单字符指令：立即执行 */
+            s_line[1] = 0;
+            CMD_Exec(s_line);
+        }
+        else if (s_line_len < CMD_MAX - 1)
+        {
+            s_line[s_line_len++] = (char)c;
+        }
+        else
+        {
+            s_line_len = 0;                             /* 太长，丢掉这一行 */
+        }
+    }
+}
+
 /* ======================= 主函数 ======================= */
 int main(void)
 {
@@ -381,10 +615,15 @@ int main(void)
 
     Key_State_Init();                   /* 记录按键上电时的电平 */
 
+    UART_GPIO_Init();                   /* 串口：PA9/PA10，115200 */
+    UART_Puts("\r\nSTM32F103 UART READY\r\n");
+    UART_Puts("CMD: 1=RGB 2=SOS 0=OFF ?=HELP status\r\n");
+
     while (1)
     {
         SysTick_1ms_Wait();                 /* 主循环 1ms 一拍 */
         s_now++;
+        CMD_Poll();                         /* 处理串口指令 */
 
         if ((s_now % KEY_SCAN_MS) == 0)     /* 每 10ms 扫一次按键 */
         {
