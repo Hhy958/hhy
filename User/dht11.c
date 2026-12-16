@@ -16,8 +16,13 @@
  * 实现说明 :
  *    - 微秒级延时与脉宽测量用 TIM4 自由计数（72MHz/72 = 1MHz，1 计数 = 1us），
  *      不占用已做 PWM 的 TIM3，也不需要关闭 SysTick 中断。
- *    - PE6 配成开漏输出(GPIO_Mode_Out_OD)：写 0 拉低总线，写 1 释放总线
- *      由外部 4.7K 上拉拉高；读 IDR 得到总线实际电平。
+ *    - PE6 总线引脚在两种模式间切换：
+ *        拉低起始信号时 -> 推挽输出(GPIO_Mode_Out_PP) 输出 0
+ *        释放总线/读取时 -> 内部上拉输入(GPIO_Mode_IPU)，与板上 4.7K 上拉并联，
+ *                          即使板上外部上拉未焊也能把总线拉高；IDR 读实际电平。
+ *    - 读失败时区分两种"没应答"：
+ *        DHT11_ERR_BUS_LOW  空闲时总线就是低电平（插反/短路/总线被拉死）
+ *        DHT11_ERR_NO_RESP  空闲为高，但发完起始信号后传感器没拉低应答（没插传感器）
  ******************************************************************************/
 #include "stm32f10x.h"
 #include "dht11.h"
@@ -71,20 +76,39 @@ static uint8_t DHT11_WaitLevel(uint8_t level, uint16_t timeout_us)
     return 1;
 }
 
-/* ======================= 初始化 ======================= */
-/* 配置 PE6：开漏输出，空闲释放总线（高电平）；启动 TIM4 1us 时基 */
-void Dht11_Init(void)
+/* ======================= PE6 单总线引脚控制 ======================= */
+/* 释放总线：切为内部上拉输入（F1 的 IPU 需 ODR 相应位为 1），
+ * 板上 4.7K 上拉与内部约 40K 上拉并联把总线拉高，同时用 IDR 读电平 */
+static void DHT11_Pin_Release(void)
 {
     GPIO_InitTypeDef gpio;
 
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
-
     gpio.GPIO_Pin   = DHT11_PIN;
-    gpio.GPIO_Mode  = GPIO_Mode_Out_OD;     /* 写 0 拉低，写 1 释放总线 */
+    gpio.GPIO_Mode  = GPIO_Mode_IPU;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(DHT11_PORT, &gpio);
+    GPIO_SetBits(DHT11_PORT, DHT11_PIN);    /* ODR=1：使能内部上拉 */
+}
 
-    GPIO_SetBits(DHT11_PORT, DHT11_PIN);    /* 空闲：释放总线，由 4.7K 上拉到 3V3 */
+/* 主机拉低总线：先写 ODR=0，再切为推挽输出，避免切换瞬间出现高电平毛刺 */
+static void DHT11_Pin_Low(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    GPIO_ResetBits(DHT11_PORT, DHT11_PIN);
+    gpio.GPIO_Pin   = DHT11_PIN;
+    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT11_PORT, &gpio);
+}
+
+/* ======================= 初始化 ======================= */
+/* 配置 PE6：空闲为内部上拉输入（释放总线 = 高电平）；启动 TIM4 1us 时基 */
+void Dht11_Init(void)
+{
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
+
+    DHT11_Pin_Release();                    /* 空闲：释放总线，由 4.7K/内部上拉拉高 */
 
     DHT11_Timer_Init();
 }
@@ -110,22 +134,23 @@ uint8_t Dht11_Read(Dht11_Data_t *out)
         return DHT11_ERR_PARAM;
     }
 
-    /* 起始信号前先确认总线能回到高电平（没上拉/对地短路时直接报无响应） */
-    GPIO_SetBits(DHT11_PORT, DHT11_PIN);
+    /* 起始信号前先确认总线能回到高电平：
+     * 若释放后仍为低，说明总线被拉死（传感器插反/对地短路/没上拉） */
+    DHT11_Pin_Release();
     if (GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN) == 0)
     {
-        return DHT11_ERR_NO_RESP;
+        return DHT11_ERR_BUS_LOW;
     }
 
-    /* 1. 主机起始信号：拉低 20ms，然后释放总线 */
-    GPIO_ResetBits(DHT11_PORT, DHT11_PIN);
+    /* 1. 主机起始信号：拉低 20ms，然后释放总线（切回上拉输入） */
+    DHT11_Pin_Low();
     DHT11_DelayUs(DHT11_START_LOW_US);
-    GPIO_SetBits(DHT11_PORT, DHT11_PIN);
+    DHT11_Pin_Release();
 
     /* 2. 等应答：DHT11 先拉低约 83us，再拉高约 87us，之后拉低开始第 1 位 */
     if (DHT11_WaitLevel(0, DHT11_TMO_RESP_US) == 0)
     {
-        return DHT11_ERR_NO_RESP;                   /* 一直没低：传感器没接/没上电 */
+        return DHT11_ERR_NO_RESP;                   /* 一直没低：没插传感器/传感器没工作 */
     }
     if (DHT11_WaitLevel(1, DHT11_TMO_EDGE_US) == 0)
     {

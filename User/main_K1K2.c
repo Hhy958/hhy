@@ -18,7 +18,8 @@
  *    DHT11 温湿度（单总线，DATA=PE6）：
  *      上电等 2s 后，每 2s 自动读一次并打印到串口（DHT11 两次读取至少间隔 2s）：
  *        DHT11: TEMP=25.0C HUMI=60.0%RH
- *      读失败时打印 DHT11: ERR NO_RESPONSE / TIMEOUT / CHECKSUM
+ *      读失败时打印 DHT11: ERR NO_RESPONSE / TIMEOUT / CHECKSUM / BUS_LOW
+ *      （BUS_LOW = 总线空闲时就是低电平，多为传感器插反/短路；NO_RESPONSE = 没插传感器或没应答）
  *      发指令 5 / dht / th 可手动查询（距上次读取不足 2s 时直接回上次缓存结果）
  *
  *    按键保留：K1 (PA0) = 红灯闪烁开关，K2 (PC13) = 蜂鸣器开关
@@ -45,6 +46,8 @@
  *                       边界处理：超长帧整帧丢弃、未知指令、串口溢出(ORE)错误
  *    V1.2  2026-12-16  新增 DHT11 温湿度采集：PE6 单总线 + TIM4 微秒时基，
  *                       每 2s 自动打印 TEMP / HUMI，指令 5/dht/th 可手动查询
+ *    V1.3  2026-12-16  DHT11 驱动增强：读取阶段改用上拉输入（兼容外部上拉未焊），
+ *                       新增 BUS_LOW 提示区分"总线被拉低"与"传感器无应答"
  ******************************************************************************/
 
 #include "stm32f10x.h"
@@ -489,6 +492,10 @@ static void DHT11_PrintResult(void)
 
     case DHT11_ERR_CHECKSUM:
         UART_Puts("DHT11: ERR CHECKSUM\r\n");
+        break;
+
+    case DHT11_ERR_BUS_LOW:
+        UART_Puts("DHT11: ERR BUS_LOW\r\n");
         break;
 
     default:
