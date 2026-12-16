@@ -1,5 +1,5 @@
 /******************************************************************************
- * 文件名 : main_TWO.K1K2.c（中断版：SysTick 1ms 时基 + EXTI 按键，主循环 WFI；循环版见 main_K1K2.c）
+ * 文件名 : main_TWO.K1K2.c（中断版：SysTick 1ms 时基 + EXTI 按键，主循环 WFI；轮询版见 main_K1K2.c）
  * 芯片   : STM32F103VET6（野火指南者）
  *
  * 功能   :
@@ -13,7 +13,7 @@
  *    EXTI0 中断            —— K1 (PA0) 上升沿（按下接 3V3）
  *    EXTI15_10 中断        —— K2 (PC13) 上升沿
  *    中断服务函数直接写在本文件里，所以工程里的 stm32f10x_it.c 保持"排除编译"；
- *    若以后要在 stm32f10x_it.c 里写中断，先把本文件末尾的三个函数删掉，
+ *    若以后要在 stm32f10x_it.c 里写中断，先把本文件里的中断函数删掉，
  *    否则会出现重复定义。
  *
  * 硬件连接（依据《野火_指南者原理图_2020-05-06》）：
@@ -36,6 +36,9 @@
  *                      主循环只 WFI 休眠，不再用任何阻塞延时
  *    V2.1  2026-12-14  RGB 极性修正：D3 公共端接 3V3 为共阳极，引脚拉低点亮，
  *                      CCR 用 255-亮度 反相计算，上电 CCR=255 灯全灭
+ *    V2.2  2026-12-16  重构：两个按键的消抖/捕获合并为 Key_Debounce_ISR、Key_Capture_Edge
+ *                      一份通用逻辑；颜色插值抽成 RGB_Lerp；SysTick 重装值改用
+ *                      SystemCoreClock 计算；补全函数注释
  ******************************************************************************/
 
 #include "stm32f10x.h"
@@ -52,6 +55,8 @@
 #define KEY2_EXTI_LINE      EXTI_Line13
 #define KEY2_EXTI_PORT_SRC  GPIO_PortSourceGPIOC
 #define KEY2_EXTI_PIN_SRC   GPIO_PinSource13
+
+#define KEY_NUM             2U              /* 按键个数 */
 
 #define BEEP_PORT           GPIOA
 #define BEEP_PIN            GPIO_Pin_8
@@ -73,24 +78,21 @@
 #define RGB_G_PIN           GPIO_Pin_0
 #define RGB_B_PIN           GPIO_Pin_1
 
-#define PWM_TOP             255         /* PWM 满量程 0~255 */
+#define PWM_TOP             255U            /* PWM 满量程 0~255 */
 
-#define KEY_DEBOUNCE_MS     15          /* 捕获到上升沿后，等 15ms 再确认电平 */
+#define KEY_DEBOUNCE_MS     15U             /* 捕获到上升沿后，等 15ms 再确认电平 */
 
 /* ======================= 运行状态（中断与主循环共享，加 volatile） ======================= */
-static volatile uint32_t s_ms      = 0;    /* 系统时基，SysTick 中断里每 1ms +1 */
-static volatile uint8_t  s_rgb_run = 0;    /* 七彩灯：1 = 正在跑 */
-static volatile uint8_t  s_sos_run = 0;    /* SOS   ：1 = 正在播 */
+static volatile uint32_t s_ms      = 0;     /* 系统时基，SysTick 中断里每 1ms +1 */
+static volatile uint8_t  s_rgb_run = 0;     /* 七彩灯：1 = 正在跑 */
+static volatile uint8_t  s_sos_run = 0;     /* SOS   ：1 = 正在播 */
 
 /* 按键消抖：EXTI 只负责"捕获到一次上升沿"，真正的判定放 SysTick 里做 */
 typedef struct
 {
-    volatile uint8_t pend;          /* 1 = 已捕获边沿，正在等消抖 */
-    volatile uint8_t cnt;           /* 剩余消抖毫秒数 */
+    volatile uint8_t pend;              /* 1 = 已捕获边沿，正在等消抖 */
+    volatile uint8_t cnt;               /* 剩余消抖毫秒数 */
 } KeyDb_t;
-
-static KeyDb_t s_k1;
-static KeyDb_t s_k2;
 
 /* ======================= SysTick：1ms 中断时基 ======================= */
 /* 注意：只在这里配置一次，之后不再碰 LOAD/VAL。
@@ -99,12 +101,15 @@ static KeyDb_t s_k2;
 static void SysTick_Init_1ms_IT(void)
 {
     SysTick->CTRL = 0x00000000;
-    SysTick->LOAD = 72000 - 1;                          /* 72MHz -> 72000 次 = 1ms */
+    SysTick->LOAD = SystemCoreClock / 1000U - 1U;       /* 72MHz -> 71999，即 1ms */
     SysTick->VAL  = 0;
-    SysTick->CTRL = 0x00000007;                         /* 时钟=HCLK，中断使能，计数使能 */
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
+                    SysTick_CTRL_TICKINT_Msk   |
+                    SysTick_CTRL_ENABLE_Msk;            /* 时钟=HCLK，中断使能，计数使能 */
 }
 
-/* ======================= GPIO 初始化 ======================= */
+/* ======================= GPIO / EXTI 初始化 ======================= */
+/* 配置 K1/K2 为下拉输入 + 上升沿触发 EXTI 中断（按下接 3V3，读到 1） */
 static void KEY_EXTI_Init(void)
 {
     GPIO_InitTypeDef gpio;
@@ -156,6 +161,7 @@ static void KEY_EXTI_Init(void)
     NVIC_Init(&nvic);
 }
 
+/* 蜂鸣器引脚 PA8：推挽输出，上电先拉低静音 */
 static void BEEP_GPIO_Init(void)
 {
     GPIO_InitTypeDef gpio;
@@ -167,9 +173,10 @@ static void BEEP_GPIO_Init(void)
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(BEEP_PORT, &gpio);
 
-    BEEP_OFF();                                          /* 上电先不响 */
+    BEEP_OFF();
 }
 
+/* RGB 三路 PWM 初始化（TIM3 CH2/3/4，初始 CCR=256 灯全灭） */
 static void RGB_PWM_Init(void)
 {
     GPIO_InitTypeDef        gpio;
@@ -199,7 +206,7 @@ static void RGB_PWM_Init(void)
     oc.TIM_OCMode      = TIM_OCMode_PWM1;
     oc.TIM_OutputState = TIM_OutputState_Enable;
     oc.TIM_OCPolarity  = TIM_OCPolarity_High;
-    oc.TIM_Pulse       = PWM_TOP + 1;                     /* 初始 CCR=256 > ARR -> 恒高 -> 灯全灭 */
+    oc.TIM_Pulse       = PWM_TOP + 1U;                    /* CCR=256 > ARR -> 恒高 -> 灯全灭 */
     TIM_OC2Init(TIM3, &oc);                              /* CH2 -> PB5 -> R */
     TIM_OC3Init(TIM3, &oc);                              /* CH3 -> PB0 -> G */
     TIM_OC4Init(TIM3, &oc);                              /* CH4 -> PB1 -> B */
@@ -220,9 +227,9 @@ static const uint8_t COLOR_TAB[7][3] =
     {128,   0, 255}
 };
 
-#define COLOR_NUM     7
-#define STEP_NUM      40            /* 40 步走完一次颜色过渡 */
-#define STEP_MS       30            /* 每 30ms 一步 -> 约 1.2 秒换一个颜色 */
+#define COLOR_NUM     7U
+#define STEP_NUM      40U           /* 40 步走完一次颜色过渡 */
+#define STEP_MS       30U           /* 每 30ms 一步 -> 约 1.2 秒换一个颜色 */
 
 static uint8_t  s_col_idx  = 0;
 static uint8_t  s_step     = 0;
@@ -233,16 +240,18 @@ static uint8_t  s_step_cnt = 0;     /* 30ms 计数（1ms 中断里累加） */
  * 所以灭灯要写 CCR = 256（大于 ARR -> 恒高 -> 真正全灭）。 */
 static void RGB_SetLevel(uint8_t r, uint8_t g, uint8_t b)
 {
-    TIM3->CCR2 = (uint16_t)(PWM_TOP + 1 - r);
-    TIM3->CCR3 = (uint16_t)(PWM_TOP + 1 - g);
-    TIM3->CCR4 = (uint16_t)(PWM_TOP + 1 - b);
+    TIM3->CCR2 = (uint16_t)(PWM_TOP + 1U - r);
+    TIM3->CCR3 = (uint16_t)(PWM_TOP + 1U - g);
+    TIM3->CCR4 = (uint16_t)(PWM_TOP + 1U - b);
 }
 
+/* 三路全灭 */
 static void RGB_AllOff(void)
 {
     RGB_SetLevel(0, 0, 0);
 }
 
+/* 从第一个颜色（红）重新开始渐变 */
 static void RGB_Restart(void)
 {
     s_col_idx  = 0;
@@ -251,12 +260,33 @@ static void RGB_Restart(void)
     RGB_SetLevel(COLOR_TAB[0][0], COLOR_TAB[0][1], COLOR_TAB[0][2]);
 }
 
-/* 在 SysTick 中断里每 1ms 调一次 */
+/* 开 / 关切换（K1 按下时调用） */
+static void RGB_Toggle(void)
+{
+    s_rgb_run = (uint8_t)(!s_rgb_run);
+    if (s_rgb_run != 0)
+    {
+        RGB_Restart();
+    }
+    else
+    {
+        RGB_AllOff();
+    }
+}
+
+/* 单通道线性插值：step=0 返回 a，step=STEP_NUM 返回 b（这里 step 取 0..STEP_NUM-1） */
+static uint8_t RGB_Lerp(uint8_t a, uint8_t b, uint8_t step)
+{
+    uint16_t inv = (uint16_t)(STEP_NUM - step);
+
+    return (uint8_t)(((uint16_t)a * inv + (uint16_t)b * step) / STEP_NUM);
+}
+
+/* 在 SysTick 中断里每 1ms 调一次：每 30ms 走一步颜色过渡 */
 static void RGB_Tick_ISR(void)
 {
     uint8_t  next;
     uint8_t  r, g, b;
-    uint16_t inv;
 
     if (++s_step_cnt < STEP_MS)
     {
@@ -264,13 +294,12 @@ static void RGB_Tick_ISR(void)
     }
     s_step_cnt = 0;
 
-    next = (uint8_t)((s_col_idx + 1) % COLOR_NUM);
+    next = (uint8_t)((s_col_idx + 1U) % COLOR_NUM);
 
-    /* 在两个颜色之间做线性插值，第 s_step 步 */
-    inv = (uint16_t)(STEP_NUM - s_step);
-    r = (uint8_t)((COLOR_TAB[s_col_idx][0] * inv + COLOR_TAB[next][0] * s_step) / STEP_NUM);
-    g = (uint8_t)((COLOR_TAB[s_col_idx][1] * inv + COLOR_TAB[next][1] * s_step) / STEP_NUM);
-    b = (uint8_t)((COLOR_TAB[s_col_idx][2] * inv + COLOR_TAB[next][2] * s_step) / STEP_NUM);
+    /* 在当前颜色与下一个颜色之间做线性插值，第 s_step 步 */
+    r = RGB_Lerp(COLOR_TAB[s_col_idx][0], COLOR_TAB[next][0], s_step);
+    g = RGB_Lerp(COLOR_TAB[s_col_idx][1], COLOR_TAB[next][1], s_step);
+    b = RGB_Lerp(COLOR_TAB[s_col_idx][2], COLOR_TAB[next][2], s_step);
 
     RGB_SetLevel(r, g, b);
 
@@ -301,11 +330,12 @@ static const SosStep SOS_SEQ[] =
     { 60, 1}, { 60, 0}, { 60, 1}, { 60, 0}, { 60, 1}                /* S */
 };
 
-#define SOS_LEN      (sizeof(SOS_SEQ) / sizeof(SOS_SEQ[0]))
+#define SOS_LEN     ((uint8_t)(sizeof(SOS_SEQ) / sizeof(SOS_SEQ[0])))
 
 static uint8_t  s_sos_idx  = 0;
 static uint16_t s_sos_left = 0;     /* 当前这一步还剩多少毫秒 */
 
+/* 开始播放一轮（K2 按下时调用）；重复调用从头开始 */
 static void SOS_Start(void)
 {
     s_sos_idx  = 0;
@@ -330,7 +360,7 @@ static void SOS_Tick_ISR(void)
         return;
     }
 
-    if (SOS_SEQ[s_sos_idx].level)
+    if (SOS_SEQ[s_sos_idx].level != 0)
     {
         BEEP_ON();
     }
@@ -343,61 +373,61 @@ static void SOS_Tick_ISR(void)
     s_sos_idx++;
 }
 
-/* ======================= 按键消抖（在 SysTick 中断里做） ======================= */
-/* 流程：EXTI 捕获到上升沿 -> 屏蔽该线 -> 15ms 后回读电平
- *       仍为高 => 确认按下，执行动作
- *       重新开放 EXTI，等下一次上升沿（必须先松手，所以按住不放不会连发） */
-static void Key_Tick_ISR(void)
+/* ======================= 按键（EXTI 捕获边沿 + SysTick 消抖） ======================= */
+/* 每个按键一份配置：端口、引脚、EXTI 线、确认按下后的动作。
+ * 两个按键共用同一套捕获/消抖函数，不再各写一遍重复逻辑。 */
+typedef struct
 {
-    /* ---------- K1：七彩灯开 / 关 ---------- */
-    if (s_k1.pend)
+    KeyDb_t       db;
+    GPIO_TypeDef *port;
+    uint16_t      pin;
+    uint32_t      exti_line;
+    void        (*on_press)(void);
+} Key_t;
+
+static Key_t s_keys[KEY_NUM] =
+{
+    { {0, 0}, KEY1_PORT, KEY1_PIN, KEY1_EXTI_LINE, RGB_Toggle },    /* K1：七彩灯开/关 */
+    { {0, 0}, KEY2_PORT, KEY2_PIN, KEY2_EXTI_LINE, SOS_Start  }     /* K2：播一轮短 SOS */
+};
+
+/* EXTI 中断里调用：捕获到上升沿后先屏蔽该线，并启动消抖计时 */
+static void Key_Capture_Edge(Key_t *k)
+{
+    EXTI->IMR &= ~(uint32_t)k->exti_line;               /* 消抖期间不再进中断 */
+    EXTI_ClearITPendingBit(k->exti_line);
+    k->db.cnt  = KEY_DEBOUNCE_MS;
+    k->db.pend = 1;
+}
+
+/* SysTick 中断里每 1ms 调一次：消抖计时到 0 后回读电平，
+ * 仍为高 => 确认按下，执行动作；随后重新开放 EXTI（必须先松手才有下一次上升沿）。 */
+static void Key_Debounce_ISR(Key_t *k)
+{
+    if (k->db.pend == 0)
     {
-        if (s_k1.cnt > 0)
-        {
-            s_k1.cnt--;
-        }
-        if (s_k1.cnt == 0)
-        {
-            s_k1.pend = 0;
+        return;
+    }
+    if (k->db.cnt > 0)
+    {
+        k->db.cnt--;
+    }
+    if (k->db.cnt != 0)
+    {
+        return;
+    }
+    k->db.pend = 0;
 
-            if (GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN))     /* 仍是高 -> 确认按下 */
-            {
-                s_rgb_run = (uint8_t)(!s_rgb_run);
-                if (s_rgb_run)
-                {
-                    RGB_Restart();
-                }
-                else
-                {
-                    RGB_AllOff();
-                }
-            }
-
-            EXTI_ClearITPendingBit(KEY1_EXTI_LINE);
-            EXTI->IMR |= (uint32_t)KEY1_EXTI_LINE;              /* 重新开放中断 */
+    if (GPIO_ReadInputDataBit(k->port, k->pin) != 0)    /* 仍是高 -> 确认按下 */
+    {
+        if (k->on_press != 0)
+        {
+            k->on_press();
         }
     }
 
-    /* ---------- K2：播一轮短 SOS ---------- */
-    if (s_k2.pend)
-    {
-        if (s_k2.cnt > 0)
-        {
-            s_k2.cnt--;
-        }
-        if (s_k2.cnt == 0)
-        {
-            s_k2.pend = 0;
-
-            if (GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN))     /* 仍是高 -> 确认按下 */
-            {
-                SOS_Start();
-            }
-
-            EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
-            EXTI->IMR |= (uint32_t)KEY2_EXTI_LINE;
-        }
-    }
+    EXTI_ClearITPendingBit(k->exti_line);
+    EXTI->IMR |= (uint32_t)k->exti_line;                /* 重新开放中断 */
 }
 
 /* ======================= 中断服务函数 ======================= */
@@ -407,10 +437,7 @@ void EXTI0_IRQHandler(void)
 {
     if (EXTI_GetITStatus(KEY1_EXTI_LINE) != RESET)
     {
-        EXTI->IMR &= ~(uint32_t)KEY1_EXTI_LINE;             /* 先屏蔽，消抖期间不再进中断 */
-        EXTI_ClearITPendingBit(KEY1_EXTI_LINE);
-        s_k1.cnt  = KEY_DEBOUNCE_MS;
-        s_k1.pend = 1;
+        Key_Capture_Edge(&s_keys[0]);
     }
 }
 
@@ -419,26 +446,28 @@ void EXTI15_10_IRQHandler(void)
 {
     if (EXTI_GetITStatus(KEY2_EXTI_LINE) != RESET)
     {
-        EXTI->IMR &= ~(uint32_t)KEY2_EXTI_LINE;
-        EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
-        s_k2.cnt  = KEY_DEBOUNCE_MS;
-        s_k2.pend = 1;
+        Key_Capture_Edge(&s_keys[1]);
     }
 }
 
 /* SysTick：1ms 一次，系统的所有节拍都在这里推进 */
 void SysTick_Handler(void)
 {
+    uint8_t i;
+
     s_ms++;                                                 /* 系统时基 */
 
-    Key_Tick_ISR();                                         /* 按键消抖与动作 */
+    for (i = 0; i < KEY_NUM; i++)                           /* 按键消抖与动作 */
+    {
+        Key_Debounce_ISR(&s_keys[i]);
+    }
 
-    if (s_rgb_run)
+    if (s_rgb_run != 0)
     {
         RGB_Tick_ISR();                                     /* 七彩过渡 */
     }
 
-    if (s_sos_run)
+    if (s_sos_run != 0)
     {
         SOS_Tick_ISR();                                     /* SOS 节奏 */
     }
@@ -448,6 +477,7 @@ void SysTick_Handler(void)
 #define DBG_UART            0       /* 1 = 打开串口调试输出，0 = 关闭（正式使用关掉，释放 PA9/PA10） */
 
 #if DBG_UART
+/* 初始化 USART1 为只发送调试口 */
 static void DBG_UART_Init(void)
 {
     GPIO_InitTypeDef gpio;
@@ -474,22 +504,26 @@ static void DBG_UART_Init(void)
     USART_Cmd(USART1, ENABLE);
 }
 
+/* 阻塞发送一个字节 */
 static void DBG_PutC(char c)
 {
-    while ((USART1->SR & 0x00000080) == 0)
+    while ((USART1->SR & USART_FLAG_TXE) == 0)
     {
     }
-    USART1->DR = (uint16_t)c;
+    USART1->DR = (uint16_t)(uint8_t)c;
 }
 
+/* 发送字符串 */
 static void DBG_Puts(const char *s)
 {
-    while (*s)
+    while (*s != '\0')
     {
-        DBG_PutC(*s++);
+        DBG_PutC(*s);
+        s++;
     }
 }
 
+/* 发送无符号十进制整数 */
 static void DBG_PutU(uint32_t v)
 {
     char buf[12];
@@ -500,7 +534,7 @@ static void DBG_PutU(uint32_t v)
         DBG_PutC('0');
         return;
     }
-    while (v > 0 && i < 11)
+    while ((v > 0) && (i < 11))
     {
         buf[i++] = (char)('0' + (v % 10));
         v /= 10;
@@ -516,6 +550,7 @@ static void DBG_PutU(uint32_t v)
 #define LED_SELFTEST        0           /* 1 = 上电只跑彩灯自检，0 = 正常程序 */
 
 #if LED_SELFTEST
+/* 粗略软件延时（仅自检用） */
 static void SELFTEST_Delay(uint32_t ms)
 {
     volatile uint32_t n;
@@ -527,20 +562,20 @@ static void SELFTEST_Delay(uint32_t ms)
     }
 }
 
+/* 绕开定时器，直接拉高 PB5/PB0/PB1（共阳极 -> 全灭） */
 static void SELFTEST_Pins(void)
 {
     GPIO_InitTypeDef gpio;
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
     gpio.GPIO_Pin   = RGB_R_PIN | RGB_G_PIN | RGB_B_PIN;
-    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;                        /* 绕开定时器，直接拉电平 */
+    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(RGB_PORT, &gpio);
     GPIO_SetBits(RGB_PORT, RGB_R_PIN | RGB_G_PIN | RGB_B_PIN);
 }
 
-/* 依次：只有R低 / 只有G低 / 只有B低 / 全高 / 全低，每个 1.5 秒
- * 第二轮排查：改成走 TIM3 的 PWM 通道（CCR），看 PWM 输出到底有没有到引脚 */
+/* 依次：只 R 亮 / 只 G 亮 / 只 B 亮 / 全灭 / 全亮，每个 1.5 秒 */
 static void SELFTEST_Run(void)
 {
     for (;;)
@@ -587,15 +622,15 @@ int main(void)
 #if DBG_UART
         {
             static uint32_t dbg_last = 0;
-            if ((uint32_t)(s_ms - dbg_last) >= 500)
+            if ((uint32_t)(s_ms - dbg_last) >= 500U)
             {
                 dbg_last = s_ms;
                 DBG_Puts("t=");     DBG_PutU(s_ms);
-                DBG_Puts(" CNT=");   DBG_PutU(TIM3->CNT);
-                DBG_Puts(" PSC=");   DBG_PutU(TIM3->PSC);
-                DBG_Puts(" ARR=");   DBG_PutU(TIM3->ARR);
-                DBG_Puts(" CR1=");   DBG_PutU(TIM3->CR1);
-                DBG_Puts(" CFGR=");  DBG_PutU(RCC->CFGR);
+                DBG_Puts(" CNT=");  DBG_PutU(TIM3->CNT);
+                DBG_Puts(" PSC=");  DBG_PutU(TIM3->PSC);
+                DBG_Puts(" ARR=");  DBG_PutU(TIM3->ARR);
+                DBG_Puts(" CR1=");  DBG_PutU(TIM3->CR1);
+                DBG_Puts(" CFGR="); DBG_PutU(RCC->CFGR);
                 DBG_Puts(" CCR=");  DBG_PutU(TIM3->CCR2);
                 DBG_PutC(',');      DBG_PutU(TIM3->CCR3);
                 DBG_PutC(',');      DBG_PutU(TIM3->CCR4);
