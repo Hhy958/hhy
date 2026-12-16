@@ -543,6 +543,11 @@
               <FilePath>..\..\User\bsp_beep.c</FilePath>
             </File>
             <File>
+              <FileName>uart_cmd.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\uart_cmd.c</FilePath>
+            </File>
+            <File>
               <FileName>main_K1K2.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\main_K1K2.c</FilePath>
@@ -751,6 +756,11 @@
               <FileName>bsp_beep.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\..\User\bsp_beep.h</FilePath>
+            </File>
+            <File>
+              <FileName>uart_cmd.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\uart_cmd.h</FilePath>
             </File>
             <File>
               <FileName>stm32f10x_conf.h</FileName>
