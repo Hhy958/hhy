@@ -548,6 +548,11 @@
               <FilePath>..\..\User\uart_cmd.c</FilePath>
             </File>
             <File>
+              <FileName>dht11.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\dht11.c</FilePath>
+            </File>
+            <File>
               <FileName>main_K1K2.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\main_K1K2.c</FilePath>
@@ -761,6 +766,11 @@
               <FileName>uart_cmd.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\..\User\uart_cmd.h</FilePath>
+            </File>
+            <File>
+              <FileName>dht11.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\dht11.h</FilePath>
             </File>
             <File>
               <FileName>stm32f10x_conf.h</FileName>

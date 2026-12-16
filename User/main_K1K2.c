@@ -8,11 +8,18 @@
  *      2 / g / green   —— 绿灯 以 200ms 间隔一亮一灭（再发一次同一颜色关闭）
  *      3 / b / blue    —— 蓝灯 以 200ms 间隔一亮一灭（再发一次同一颜色关闭）
  *      4 / beep        —— 蜂鸣器 开 / 关
+ *      5 / dht / th    —— 立即查询一次温湿度并打印
  *      0 / off / all   —— 全部关闭
  *      ? / help        —— 打印指令表
  *    帧结束：连续 30ms 没有新字节就认为一条指令结束（不区分大小写，忽略首尾空格）
  *    回显关闭，只回执行结果；无法识别的指令回 "ERR:UNKNOWN"，
  *    超过 15 个字符的超长帧整帧丢弃并回 "ERR:TOO_LONG"
+ *
+ *    DHT11 温湿度（单总线，DATA=PE6）：
+ *      上电等 2s 后，每 2s 自动读一次并打印到串口（DHT11 两次读取至少间隔 2s）：
+ *        DHT11: TEMP=25.0C HUMI=60.0%RH
+ *      读失败时打印 DHT11: ERR NO_RESPONSE / TIMEOUT / CHECKSUM
+ *      发指令 5 / dht / th 可手动查询（距上次读取不足 2s 时直接回上次缓存结果）
  *
  *    按键保留：K1 (PA0) = 红灯闪烁开关，K2 (PC13) = 蜂鸣器开关
  *
@@ -21,23 +28,28 @@
  *
  * 模块划分 :
  *    uart_cmd.c —— 环形缓冲 / 行组装 / 指令别名查表（公共组件，可单独测试）
- *    本文件     —— 硬件初始化、LED 闪烁状态机、蜂鸣器、按键扫描、指令执行
+ *    dht11.c    —— DHT11 单总线驱动（PE6 + TIM4 微秒时基）
+ *    本文件     —— 硬件初始化、LED 闪烁状态机、蜂鸣器、按键扫描、指令执行、温湿度显示
  *
  * 硬件连接（依据《野火_指南者原理图_2020-05-06》）：
- *    LED  : PB5=TIM3_CH2(部分重映射)=R、PB0=TIM3_CH3=G、PB1=TIM3_CH4=B
- *           共阳极接 3.3V，引脚拉低点亮，灭灯写 CCR=256（大于 ARR）
- *    BEEP : PA8，高电平鸣响
- *    KEY  : PA0 / PC13，4.7K 下拉，按下接 3V3（读到 1）
+ *    LED   : PB5=TIM3_CH2(部分重映射)=R、PB0=TIM3_CH3=G、PB1=TIM3_CH4=B
+ *            共阳极接 3.3V，引脚拉低点亮，灭灯写 CCR=256（大于 ARR）
+ *    BEEP  : PA8，高电平鸣响
+ *    KEY   : PA0 / PC13，4.7K 下拉，按下接 3V3（读到 1）
+ *    DHT11 : U16 接口，VDD=3V3、DATA=PE6（4.7K 上拉）、GND=GND
  *
  * 版本记录 :
  *    V1.0  2026-12-15  上位机数字指令控制：1红 / 2绿 / 3蓝 200ms 闪烁，4 蜂鸣器
  *    V1.1  2026-12-16  重构：接入 uart_cmd 公共模块；按键扫描合并为一份通用逻辑；
  *                       指令处理拆成"查表 + 执行"；补全函数注释；
  *                       边界处理：超长帧整帧丢弃、未知指令、串口溢出(ORE)错误
+ *    V1.2  2026-12-16  新增 DHT11 温湿度采集：PE6 单总线 + TIM4 微秒时基，
+ *                       每 2s 自动打印 TEMP / HUMI，指令 5/dht/th 可手动查询
  ******************************************************************************/
 
 #include "stm32f10x.h"
 #include "uart_cmd.h"
+#include "dht11.h"
 
 /* ======================= 引脚与参数定义 ======================= */
 #define KEY1_PORT           GPIOA
@@ -414,6 +426,111 @@ static void UART_Puts(const char *s)
     }
 }
 
+/* 发送无符号十进制整数（逐位取出，再逆序发送） */
+static void UART_PutU(uint32_t v)
+{
+    char    buf[12];
+    uint8_t i = 0;
+
+    if (v == 0U)
+    {
+        UART_PutC('0');
+        return;
+    }
+    while ((v > 0U) && (i < 10U))
+    {
+        buf[i] = (char)('0' + (v % 10U));
+        i++;
+        v /= 10U;
+    }
+    while (i > 0U)
+    {
+        i--;
+        UART_PutC(buf[i]);
+    }
+}
+
+/* ======================= DHT11 温湿度显示（DATA=PE6） ======================= */
+#define DHT11_PERIOD_MS     2000U       /* 采样周期：DHT11 两次读取至少间隔 2s */
+#define DHT11_FIRST_MS      2000U       /* 上电后至少等 2s 再读第一次 */
+
+static Dht11_Data_t s_th;                   /* 最近一次成功读到的数据 */
+static uint8_t  s_th_result = 0xFFU;        /* 最近一次读取结果：0xFF = 还没读过 */
+static uint32_t s_th_next   = DHT11_FIRST_MS; /* 下一次允许读取的 s_now 时刻 */
+
+/* 把最近一次读取结果打印到串口（一行一条，串口助手直接可读） */
+static void DHT11_PrintResult(void)
+{
+    switch (s_th_result)
+    {
+    case DHT11_OK:
+        UART_Puts("DHT11: TEMP=");
+        if (s_th.temp_neg != 0U)
+        {
+            UART_PutC('-');
+        }
+        UART_PutU((uint32_t)s_th.temp_int);
+        UART_PutC('.');
+        UART_PutU((uint32_t)s_th.temp_dec);
+        UART_Puts("C HUMI=");
+        UART_PutU((uint32_t)s_th.humi_int);
+        UART_PutC('.');
+        UART_PutU((uint32_t)s_th.humi_dec);
+        UART_Puts("%RH\r\n");
+        break;
+
+    case DHT11_ERR_NO_RESP:
+        UART_Puts("DHT11: ERR NO_RESPONSE\r\n");
+        break;
+
+    case DHT11_ERR_TIMEOUT:
+        UART_Puts("DHT11: ERR TIMEOUT\r\n");
+        break;
+
+    case DHT11_ERR_CHECKSUM:
+        UART_Puts("DHT11: ERR CHECKSUM\r\n");
+        break;
+
+    default:
+        UART_Puts("DHT11: NOT READ YET\r\n");
+        break;
+    }
+}
+
+/* 读一次并立刻打印结果（定时轮询和手动指令共用） */
+static void DHT11_Sample(void)
+{
+    s_th_result = Dht11_Read(&s_th);
+    DHT11_PrintResult();
+}
+
+/* 主循环随时调用：距上次读取满 DHT11_PERIOD_MS 就自动读一次并打印；
+ * 读一次阻塞约 25ms（20ms 起始信号 + 约 5ms 数据），SysTick 中断不受影响 */
+static void DHT11_Poll(void)
+{
+    if ((int32_t)(s_now - s_th_next) < 0)
+    {
+        return;
+    }
+    s_th_next = s_now + DHT11_PERIOD_MS;
+    DHT11_Sample();
+}
+
+/* 串口指令 5 / dht / th：手动查询温湿度。
+ * 距上次读取不足 2s 时直接打印上次缓存的结果，避免读得太密导致传感器不应答。 */
+static void CMD_ExecDht(void)
+{
+    if ((int32_t)(s_now - s_th_next) >= 0)
+    {
+        s_th_next = s_now + DHT11_PERIOD_MS;
+        DHT11_Sample();
+    }
+    else
+    {
+        DHT11_PrintResult();
+    }
+}
+
 /* ======================= 串口指令处理 ======================= */
 /* 指令编号：作为 switch 的标签，具体字符串匹配交给别名表 */
 typedef enum
@@ -423,6 +540,7 @@ typedef enum
     CMD_GREEN,
     CMD_BLUE,
     CMD_BEEP,
+    CMD_DHT,
     CMD_ALL_OFF,
     CMD_HELP
 } CmdId_t;
@@ -441,6 +559,9 @@ static const CmdAlias_t CMD_ALIAS[] =
     { "blue",  (uint8_t)CMD_BLUE    },
     { "4",     (uint8_t)CMD_BEEP    },
     { "beep",  (uint8_t)CMD_BEEP    },
+    { "5",     (uint8_t)CMD_DHT     },
+    { "dht",   (uint8_t)CMD_DHT     },
+    { "th",    (uint8_t)CMD_DHT     },
     { "0",     (uint8_t)CMD_ALL_OFF },
     { "off",   (uint8_t)CMD_ALL_OFF },
     { "all",   (uint8_t)CMD_ALL_OFF },
@@ -485,11 +606,14 @@ static void CMD_Exec(const char *cmd)
         BEEP_Toggle();
         UART_Puts((s_beep_run != 0) ? "BEEP:ON\r\n" : "BEEP:OFF\r\n");
         break;
+    case CMD_DHT:
+        CMD_ExecDht();
+        break;
     case CMD_ALL_OFF:
         CMD_ExecAllOff();
         break;
     case CMD_HELP:
-        UART_Puts("1=RED 2=GREEN 3=BLUE 4=BEEP 0=OFF\r\n");
+        UART_Puts("1=RED 2=GREEN 3=BLUE 4=BEEP 5=DHT 0=OFF\r\n");
         break;
     default:
         UART_Puts("ERR:UNKNOWN\r\n");
@@ -538,6 +662,7 @@ int main(void)
 
     GPIO_All_Init();
     LED_PWM_Init();
+    Dht11_Init();
     SysTick_Init_1ms();
     LED_AllOff();
     BEEP_OFF();
@@ -556,7 +681,8 @@ int main(void)
     {
         uint32_t now = s_now;
 
-        CMD_Poll();                         /* 串口数据随时处理 */
+        CMD_Poll();                         /* 串口指令随时处理 */
+        DHT11_Poll();                       /* 每 2s 自动读一次温湿度并打印 */
 
         if (now != last_ms)                 /* 每个 1ms 节拍处理一次 */
         {
