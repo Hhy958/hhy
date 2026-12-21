@@ -8,7 +8,8 @@
  *                           通知 Task_Led / Task_Buzzer / Task_Gui
  *   Task_Led    (优先级 2)  红/绿/蓝 LED 状态机（TIM3 PWM 共阳极），200ms 翻转一次；
  *                           通过队列接收切换命令，可同时响应按键与串口
- *   Task_Buzzer (优先级 2)  蜂鸣器 PA8 开关；通过队列接收切换/关闭命令
+ *   Task_Buzzer (优先级 2)  蜂鸣器 PA8 开关（TIM1_CH1 输出 2.7kHz PWM，兼容有源/无源）；
+ *                           通过队列接收切换/关闭命令
  *   Task_Serial (优先级 3)  USART1 115200 8N1：接收中断把字节放进环形缓冲，
  *                           本任务每 5ms 取出并组装一行（30ms 空闲成帧），解析指令后
  *                           用队列分发给 LED / 蜂鸣器 / DHT11 任务；每秒上报运行状态
@@ -16,7 +17,9 @@
  *                           读位宽是 us 级时序、不能被其他任务抢占，读完即阻塞让出 CPU；
  *                           经串口打印 TEMP / HUMI，并把温湿度快照给 GUI 任务显示
  *   Task_Gui    (优先级 1)  STemWin 5.44 + ILI9341(FSMC)；蓝底界面 P1 显示温度/湿度/
- *                           运行秒数，按 K1 切到 P2 显示本人姓名/学号/专业信息
+ *                           运行秒数，P2 显示本人姓名/学号/专业信息
+ *   Task_Touch  (优先级 2)  每 10ms 调用 GUI_TOUCH_Exec() 扫描 XPT2046 触摸屏；
+ *                           Task_Gui 检测屏幕按钮按下后切换 P1/P2 页面
  *
  * 时间管理 :
  *   所有延时 / 超时均使用 FreeRTOS 节拍（SysTick 1ms）：
@@ -36,12 +39,15 @@
  *   DHT11 : U16 接口 VDD=3V3、DATA=PE6（4.7K 上拉）、GND
  *   USART1: PA9=TX、PA10=RX，经 CH340 连 PC
  *   LCD   : FSMC 16bit 并口（PD/PE 口），背光 PD12，复位 PE1，3.2 寸 240x320
+ *   TOUCH : XPT2046 软件 SPI（CS=PD13、CLK=PE0、MOSI=PE2、MISO=PE3、PENIRQ=PE4）
  *
  * 版本记录 :
  *   V1.0  2026-12-17  把原裸机版 5 个功能移植为 5 个 FreeRTOS 任务，
  *                     使用队列 + 互斥锁进行任务间通信与串口发送保护
  *   V2.0  2026-12-21  增加 STemWin + ILI9341 显示任务（P1 温湿度/运行时间，
  *                     P2 本人信息），K1 改为翻页；串口增加翻页指令与状态上报
+ *   V2.1  2026-12-21  蜂鸣器改用 TIM1_CH1 PWM 驱动避免无源/阈值问题；加入 XPT2046
+ *                     触摸，P1/P2 底部增加屏幕按钮，点一下即可切页
  ******************************************************************************/
 #include "stm32f10x.h"
 #include "FreeRTOS.h"
@@ -52,6 +58,7 @@
 #include "dht11.h"
 #include "GUI.h"
 #include "bsp_ili9341_lcd.h"
+#include "bsp_xpt2046_lcd.h"
 
 /* ======================= 引脚与参数定义 ======================= */
 #define KEY1_PORT           GPIOA
@@ -62,8 +69,8 @@
 
 #define BEEP_PORT           GPIOA
 #define BEEP_PIN            GPIO_Pin_8
-#define BEEP_ON()           GPIO_SetBits(BEEP_PORT, BEEP_PIN)
-#define BEEP_OFF()          GPIO_ResetBits(BEEP_PORT, BEEP_PIN)
+#define BEEP_PWM_TOP        369U        /* 1MHz / 370 = 2.7kHz，覆盖无源蜂鸣器谐振点 */
+#define BEEP_PWM_ON_CCR     333U        /* 90% 占空比：有源蜂鸣器等效接近直流 3V */
 
 #define LED_PORT            GPIOB
 #define LED_R_PIN           GPIO_Pin_5
@@ -94,6 +101,7 @@
 #define PRIO_KEY            2U
 #define PRIO_LED            2U
 #define PRIO_BEEP           2U
+#define PRIO_TOUCH          2U
 #define PRIO_GUI            1U
 #define PRIO_DHT            4U
 
@@ -102,6 +110,7 @@
 #define STACK_KEY           128U
 #define STACK_LED           128U
 #define STACK_BEEP          128U
+#define STACK_TOUCH         192U
 #define STACK_GUI           1536U
 #define STACK_DHT           192U
 
@@ -149,6 +158,45 @@ static TickType_t Ms_To_Ticks(uint32_t ms)
     return (TickType_t)(ms / portTICK_PERIOD_MS);
 }
 
+/* ======================= 蜂鸣器驱动（TIM1_CH1 / PA8 PWM） ======================= */
+/* 2.7kHz、90% 占空比：有源蜂鸣器接近直流 3V 会响，无源蜂鸣器也能被 2.7kHz 方波驱动 */
+static void BEEP_SetOn(uint8_t on)
+{
+    TIM1->CCR1 = (on != 0U) ? BEEP_PWM_ON_CCR : 0U;
+}
+
+static void BEEP_PWM_Init(void)
+{
+    GPIO_InitTypeDef gpio;
+    TIM_TimeBaseInitTypeDef tb;
+    TIM_OCInitTypeDef oc;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM1, ENABLE);
+
+    gpio.GPIO_Pin   = BEEP_PIN;
+    gpio.GPIO_Mode  = GPIO_Mode_AF_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(BEEP_PORT, &gpio);
+
+    tb.TIM_Prescaler         = 71;              /* 72MHz / 72 = 1MHz */
+    tb.TIM_CounterMode       = TIM_CounterMode_Up;
+    tb.TIM_Period            = BEEP_PWM_TOP;    /* 1MHz / 370 = 2.7kHz */
+    tb.TIM_ClockDivision     = TIM_CKD_DIV1;
+    tb.TIM_RepetitionCounter = 0U;
+    TIM_TimeBaseInit(TIM1, &tb);
+
+    TIM_OCStructInit(&oc);
+    oc.TIM_OCMode      = TIM_OCMode_PWM1;
+    oc.TIM_OutputState = TIM_OutputState_Enable;
+    oc.TIM_OCPolarity  = TIM_OCPolarity_High;
+    oc.TIM_Pulse       = 0U;
+    TIM_OC1Init(TIM1, &oc);                     /* CH1 -> PA8 */
+
+    TIM_CtrlPWMOutputs(TIM1, ENABLE);           /* 高级定时器必须开 MOE */
+    TIM_Cmd(TIM1, ENABLE);
+    BEEP_SetOn(0U);
+}
+
 /* ======================= GPIO 初始化 ======================= */
 static void GPIO_All_Init(void)
 {
@@ -170,11 +218,7 @@ static void GPIO_All_Init(void)
     gpio.GPIO_Pin   = KEY2_PIN;
     GPIO_Init(KEY2_PORT, &gpio);
 
-    /* BEEP=PA8 推挽输出，上电先静音 */
-    gpio.GPIO_Pin  = BEEP_PIN;
-    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
-    GPIO_Init(BEEP_PORT, &gpio);
-    BEEP_OFF();
+    /* BEEP=PA8 由 BEEP_PWM_Init() 配成 TIM1_CH1 复用推挽 */
 
     /* LED=PB5/PB0/PB1 复用推挽，交给 TIM3 PWM 驱动 */
     gpio.GPIO_Pin  = LED_R_PIN | LED_G_PIN | LED_B_PIN;
@@ -457,7 +501,7 @@ static void Task_Buzzer(void *pvParameters)
 
     (void)pvParameters;
 
-    BEEP_OFF();
+    BEEP_SetOn(0U);
 
     for (;;)
     {
@@ -472,14 +516,7 @@ static void Task_Buzzer(void *pvParameters)
                 on = (uint8_t)(!on);
             }
 
-            if (on != 0U)
-            {
-                BEEP_ON();
-            }
-            else
-            {
-                BEEP_OFF();
-            }
+            BEEP_SetOn(on);
             s_beep_on = on;
 
             if (msg.ack != 0U)
@@ -535,7 +572,7 @@ static void Key_OnPress(uint8_t action)
     {
         BeepMsg_t msg;
         msg.action = BEEP_ACT_TOGGLE;
-        msg.ack    = 0U;
+        msg.ack    = 1U;                /* 按键也回一行 BEEP:ON/OFF，方便串口确认 */
         (void)xQueueSend(s_beep_q, &msg, Ms_To_Ticks(10U));
     }
 }
@@ -727,6 +764,13 @@ static void Task_Dht11(void *pvParameters)
 #define COL_RED             0xFFFF6B6BUL
 #define COL_SUBTLE          0xFFB8C7E8UL
 
+/* 屏幕触摸按钮区域（P1/P2 底部共用），点击热区比可见按钮略大一圈 */
+#define UI_BTN_X0           20
+#define UI_BTN_X1           219
+#define UI_BTN_Y0           258
+#define UI_BTN_Y1           300
+#define UI_BTN_PAD          8
+
 /* “贺宏宇”三个字的 64x22 点阵（由微软雅黑粗体生成，1bpp） */
 #define NAME_BMP_W          64U
 #define NAME_BMP_H          22U
@@ -856,7 +900,17 @@ static void UI_DrawBitmapName(int x0, int y0, U32 color)
     }
 }
 
-/* P1 静态框架：蓝底 + 顶栏 + 三张卡片 */
+/* 绘制底部触摸按钮（P1/P2 通用） */
+static void UI_DrawPageButton(const char *text)
+{
+    GUI_SetColor(COL_ACCENT);
+    GUI_FillRoundedRect(UI_BTN_X0, UI_BTN_Y0, UI_BTN_X1, UI_BTN_Y1, 8);
+    GUI_SetColor(COL_CARD_DARK);
+    GUI_SetFont(&GUI_Font16_1);
+    GUI_DispStringHCenterAt(text, UI_W / 2, 271);
+}
+
+/* P1 静态框架：蓝底 + 顶栏 + 三张卡片 + 底部触摸按钮 */
 static void UI_DrawPage1Static(void)
 {
     GUI_SetBkColor(COL_BG);
@@ -873,44 +927,45 @@ static void UI_DrawPage1Static(void)
 
     /* 状态条 */
     GUI_SetColor(COL_CARD_DARK);
-    GUI_FillRoundedRect(8, 40, 231, 58, 4);
+    GUI_FillRoundedRect(8, 38, 231, 56, 4);
     GUI_SetColor(COL_SUBTLE);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("DHT11", 14, 43);
+    GUI_DispStringAt("DHT11", 14, 41);
 
     /* 温度卡片 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 64, 231, 142, 6);
+    GUI_FillRoundedRect(8, 60, 231, 132, 6);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(8, 70, 12, 136);
+    GUI_FillRect(8, 66, 12, 126);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("TEMPERATURE", 22, 72);
+    GUI_DispStringAt("TEMPERATURE", 22, 66);
 
     /* 湿度卡片 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 148, 231, 226, 6);
+    GUI_FillRoundedRect(8, 136, 231, 208, 6);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(8, 154, 12, 220);
+    GUI_FillRect(8, 142, 12, 202);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("HUMIDITY", 22, 156);
+    GUI_DispStringAt("HUMIDITY", 22, 142);
 
-    /* 运行时间卡片 */
+    /* 运行时间卡片：标题在左，秒数在右 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 232, 231, 286, 6);
+    GUI_FillRoundedRect(8, 212, 231, 250, 6);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(8, 238, 12, 280);
+    GUI_FillRect(8, 216, 12, 246);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("RUN TIME (SECONDS)", 22, 237);
+    GUI_DispStringAt("RUN TIME (s)", 22, 226);
 
-    /* 底栏提示 */
+    /* 屏幕按钮 + 底部提示 */
+    UI_DrawPageButton("SWITCH TO P2 >");
     GUI_SetColor(COL_HDR);
-    GUI_FillRect(0, 292, UI_W - 1, UI_H - 1);
+    GUI_FillRect(0, 306, UI_W - 1, UI_H - 1);
     GUI_SetColor(COL_SUBTLE);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringHCenterAt("K1: PAGE   K2: BEEP", UI_W / 2, 299);
+    GUI_DispStringHCenterAt("K1: PAGE   K2: BEEP", UI_W / 2, 306);
 }
 
 static void UI_UpdatePage1Dynamic(uint8_t valid, uint8_t neg, uint8_t ti, uint8_t td,
@@ -918,50 +973,52 @@ static void UI_UpdatePage1Dynamic(uint8_t valid, uint8_t neg, uint8_t ti, uint8_
 {
     char buf[20];
     char *p;
+    int  x;
 
     /* 状态条 */
     GUI_SetColor(COL_CARD_DARK);
-    GUI_FillRect(70, 41, 229, 57);
+    GUI_FillRect(68, 39, 229, 55);
     GUI_SetFont(&GUI_Font13B_1);
     if (valid != 0U)
     {
         GUI_SetColor(COL_GREEN);
-        GUI_DispStringAt("ONLINE", 72, 43);
+        GUI_DispStringAt("ONLINE", 72, 41);
     }
     else
     {
         GUI_SetColor(COL_YELLOW);
-        GUI_DispStringAt("WAITING / ERROR", 72, 43);
+        GUI_DispStringAt("WAITING / ERROR", 72, 41);
     }
 
     /* 温度 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRect(20, 92, 224, 136);
+    GUI_FillRect(20, 82, 224, 128);
     UI_FormatTemp(buf, valid, neg, ti, td);
     GUI_SetColor(valid ? COL_YELLOW : COL_SUBTLE);
     GUI_SetFont(&GUI_Font32B_1);
-    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 98);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 86);
 
     /* 湿度 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRect(20, 176, 224, 220);
+    GUI_FillRect(20, 158, 224, 204);
     UI_FormatHumi(buf, valid, hi, hd);
     GUI_SetColor(valid ? COL_ACCENT : COL_SUBTLE);
     GUI_SetFont(&GUI_Font32B_1);
-    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 182);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 162);
 
-    /* 运行秒数 */
+    /* 运行秒数（右对齐） */
     GUI_SetColor(COL_CARD);
-    GUI_FillRect(20, 254, 224, 282);
+    GUI_FillRect(130, 216, 224, 246);
     p = buf;
     p = UI_AppendU32(p, run_s);
     (void)UI_AppendStr(p, " s");
     GUI_SetColor(GUI_WHITE);
     GUI_SetFont(&GUI_Font24B_1);
-    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 254);
+    x = 224 - GUI_GetStringDistX(buf);
+    GUI_DispStringAt(buf, x, 216);
 }
 
-/* P2 静态页面：个人姓名 / 学号 / 专业 */
+/* P2 静态页面：个人姓名 / 学号 / 专业 + 底部触摸按钮 */
 static void UI_DrawPage2Static(void)
 {
     GUI_SetBkColor(COL_BG);
@@ -977,43 +1034,62 @@ static void UI_DrawPage2Static(void)
     GUI_DispStringAt("P2", 212, 10);
 
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 46, 231, 282, 8);
+    GUI_FillRoundedRect(8, 40, 231, 246, 8);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(30, 54, 209, 56);
+    GUI_FillRect(30, 48, 209, 50);
 
     /* 中文姓名点阵 */
-    UI_DrawBitmapName((UI_W - (int)NAME_BMP_W) / 2, 70, GUI_WHITE);
+    UI_DrawBitmapName((UI_W - (int)NAME_BMP_W) / 2, 54, GUI_WHITE);
 
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(58, 104, 181, 106);
+    GUI_FillRect(58, 84, 181, 86);
 
     GUI_SetColor(GUI_WHITE);
     GUI_SetFont(&GUI_Font24B_1);
-    GUI_DispStringHCenterAt(STUDENT_NAME, UI_W / 2, 116);
+    GUI_DispStringHCenterAt(STUDENT_NAME, UI_W / 2, 94);
 
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("STUDENT ID", 28, 164);
+    GUI_DispStringAt("STUDENT ID", 28, 134);
     GUI_SetColor(GUI_WHITE);
     GUI_SetFont(&GUI_Font16_1);
-    GUI_DispStringAt(STUDENT_ID, 28, 180);
+    GUI_DispStringAt(STUDENT_ID, 28, 150);
 
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("MAJOR", 28, 208);
+    GUI_DispStringAt("MAJOR", 28, 178);
     GUI_SetColor(GUI_WHITE);
     GUI_SetFont(&GUI_Font16_1);
-    GUI_DispStringAt(STUDENT_MAJOR, 28, 224);
+    GUI_DispStringAt(STUDENT_MAJOR, 28, 194);
 
     GUI_SetColor(COL_YELLOW);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringHCenterAt("MY OWN WORK", UI_W / 2, 258);
+    GUI_DispStringHCenterAt("MY OWN WORK", UI_W / 2, 224);
 
+    UI_DrawPageButton("< BACK TO P1");
     GUI_SetColor(COL_HDR);
-    GUI_FillRect(0, 292, UI_W - 1, UI_H - 1);
+    GUI_FillRect(0, 306, UI_W - 1, UI_H - 1);
     GUI_SetColor(COL_SUBTLE);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringHCenterAt("K1: BACK TO P1   K2: BEEP", UI_W / 2, 299);
+    GUI_DispStringHCenterAt("K1: PAGE   K2: BEEP", UI_W / 2, 306);
+}
+
+/* 每 10ms 调一次 GUI_TOUCH_Exec，让 STemWin 更新触摸状态 */
+static void Task_Touch(void *pvParameters)
+{
+    (void)pvParameters;
+
+    for (;;)
+    {
+        GUI_TOUCH_Exec();
+        vTaskDelay(Ms_To_Ticks(10U));
+    }
+}
+
+static uint8_t UI_TouchInButton(int x, int y)
+{
+    return ((x >= (UI_BTN_X0 - UI_BTN_PAD)) && (x <= (UI_BTN_X1 + UI_BTN_PAD)) &&
+            (y >= (UI_BTN_Y0 - UI_BTN_PAD)) && (y <= (UI_BTN_Y1 + UI_BTN_PAD))) ? 1U : 0U;
 }
 
 static void Task_Gui(void *pvParameters)
@@ -1024,16 +1100,32 @@ static void Task_Gui(void *pvParameters)
     uint8_t  neg, ti, td, hi, hd;
     uint8_t  last_valid = 0xFFU;
     uint8_t  last_neg = 0U, last_ti = 0U, last_td = 0U, last_hi = 0U, last_hd = 0U;
+    uint8_t  last_touch_down = 0U;
     uint32_t run_s;
     uint32_t last_run = 0xFFFFFFFFUL;
+    GUI_PID_STATE st;
 
     (void)pvParameters;
 
     GUI_Init();
+    (void)xTaskCreate(Task_Touch, "TOUCH", STACK_TOUCH, NULL, PRIO_TOUCH, NULL);
     UART_SendStr("LCD: READY\r\n");
 
     for (;;)
     {
+        /* 屏幕按钮：只在“按下且落在按钮内”的上升沿切页一次，按住不连发 */
+        st.x = 0;
+        st.y = 0;
+        st.Pressed = 0U;
+        st.Layer = 0U;
+        (void)GUI_TOUCH_GetState(&st);
+        if ((st.Pressed != 0U) && (last_touch_down == 0U) &&
+            (UI_TouchInButton(st.x, st.y) != 0U))
+        {
+            s_page = (uint8_t)((s_page == PAGE_MONITOR) ? PAGE_INFO : PAGE_MONITOR);
+        }
+        last_touch_down = (st.Pressed != 0U) ? 1U : 0U;
+
         page = s_page;
         if (page != drawn_page)
         {
@@ -1078,7 +1170,7 @@ static void Task_Gui(void *pvParameters)
             }
         }
 
-        vTaskDelay(Ms_To_Ticks(100U));
+        vTaskDelay(Ms_To_Ticks(20U));
     }
 }
 
@@ -1271,9 +1363,11 @@ int main(void)
     RCC_AHBPeriphClockCmd(RCC_AHBPeriph_CRC, ENABLE);
 
     GPIO_All_Init();
+    BEEP_PWM_Init();
     LED_PWM_Init();
     Dht11_Init();
     ILI9341_Init();                     /* 点亮 LCD 并读 ID，GUI_Init 后显示页面 */
+    XPT2046_Init();                     /* XPT2046 触摸屏 GPIO 初始化 */
 
     RingBuf_Init(&s_rx);
     LineAsm_Init(&s_line);

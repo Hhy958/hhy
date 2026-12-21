@@ -9,8 +9,8 @@
   #define GUI_OS                  (0)
 #endif
 
-#define GUI_SUPPORT_TOUCH         (0)
-#define GUI_SUPPORT_MOUSE         (0)
+#define GUI_SUPPORT_TOUCH         (1)
+#define GUI_SUPPORT_MOUSE         (1)
 #define GUI_DEFAULT_FONT          &GUI_Font8x16
 
 #define GUI_WINSUPPORT            (1)
