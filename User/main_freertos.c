@@ -3,28 +3,31 @@
  * 模块   : 五个任务全部交给 FreeRTOS V9.0.0 管理（STM32F103VET6 野火指南者）
  *
  * 任务划分 :
- *   Task_Key    (优先级 2)  K1(PA0)=红灯闪烁开关、K2(PC13)=蜂鸣器开关
- *                           每 10ms 扫描一次，连续 30ms 一致才确认；按下后通过队列
- *                           通知 Task_Led / Task_Buzzer
+ *   Task_Key    (优先级 2)  K1(PA0)=切换屏幕 P1/P2、K2(PC13)=蜂鸣器开关
+ *                           每 10ms 扫描一次，连续 30ms 一致才确认；按下后通过队列/标志
+ *                           通知 Task_Led / Task_Buzzer / Task_Gui
  *   Task_Led    (优先级 2)  红/绿/蓝 LED 状态机（TIM3 PWM 共阳极），200ms 翻转一次；
  *                           通过队列接收切换命令，可同时响应按键与串口
  *   Task_Buzzer (优先级 2)  蜂鸣器 PA8 开关；通过队列接收切换/关闭命令
  *   Task_Serial (优先级 3)  USART1 115200 8N1：接收中断把字节放进环形缓冲，
  *                           本任务每 5ms 取出并组装一行（30ms 空闲成帧），解析指令后
- *                           用队列分发给 LED / 蜂鸣器 / DHT11 任务
+ *                           用队列分发给 LED / 蜂鸣器 / DHT11 任务；每秒上报运行状态
  *   Task_Dht11  (优先级 4，最高) 每 2s 读一次 DHT11（PE6 单总线 + TIM4 微秒时基），
  *                           读位宽是 us 级时序、不能被其他任务抢占，读完即阻塞让出 CPU；
- *                           经串口打印 TEMP / HUMI；串口指令 5/dht/th 可立即查询
+ *                           经串口打印 TEMP / HUMI，并把温湿度快照给 GUI 任务显示
+ *   Task_Gui    (优先级 1)  STemWin 5.44 + ILI9341(FSMC)；蓝底界面 P1 显示温度/湿度/
+ *                           运行秒数，按 K1 切到 P2 显示本人姓名/学号/专业信息
  *
  * 时间管理 :
  *   所有延时 / 超时均使用 FreeRTOS 节拍（SysTick 1ms）：
  *   vTaskDelay、xTaskGetTickCount、队列阻塞超时；不再使用空循环 delay。
  *
- * 串口指令（与原裸机版一致） :
+ * 串口指令（在原裸机版基础上增加翻页） :
  *   1/r/red  红 200ms 闪烁开关       2/g/green  绿 200ms 闪烁开关
  *   3/b/blue 蓝 200ms 闪烁开关       4/beep     蜂鸣器开关
  *   5/dht/th 立即查询温湿度          0/off/all  全部关闭
- *   ?/help   打印指令表
+ *   p/page/next 切换屏幕 P1/P2       ?/help     打印指令表
+ *   串口每秒上报 STAT:RUN=xxs,PAGE=P1,LED=OFF,BEEP=OFF
  *
  * 硬件引脚（依据《野火_指南者原理图_2020-05-06》） :
  *   LED   : PB5=TIM3_CH2(部分重映射)红、PB0=TIM3_CH3 绿、PB1=TIM3_CH4 蓝（共阳极，低有效）
@@ -32,10 +35,13 @@
  *   KEY   : K1=PA0、K2=PC13，4.7K 下拉，按下读 1
  *   DHT11 : U16 接口 VDD=3V3、DATA=PE6（4.7K 上拉）、GND
  *   USART1: PA9=TX、PA10=RX，经 CH340 连 PC
+ *   LCD   : FSMC 16bit 并口（PD/PE 口），背光 PD12，复位 PE1，3.2 寸 240x320
  *
  * 版本记录 :
  *   V1.0  2026-12-17  把原裸机版 5 个功能移植为 5 个 FreeRTOS 任务，
  *                     使用队列 + 互斥锁进行任务间通信与串口发送保护
+ *   V2.0  2026-12-21  增加 STemWin + ILI9341 显示任务（P1 温湿度/运行时间，
+ *                     P2 本人信息），K1 改为翻页；串口增加翻页指令与状态上报
  ******************************************************************************/
 #include "stm32f10x.h"
 #include "FreeRTOS.h"
@@ -44,6 +50,8 @@
 #include "semphr.h"
 #include "uart_cmd.h"
 #include "dht11.h"
+#include "GUI.h"
+#include "bsp_ili9341_lcd.h"
 
 /* ======================= 引脚与参数定义 ======================= */
 #define KEY1_PORT           GPIOA
@@ -70,6 +78,15 @@
 #define DHT11_PERIOD_MS     2000U       /* DHT11 两次读取至少间隔 2s */
 #define DHT11_FIRST_MS      2000U       /* 上电后等 2s 再读第一次 */
 
+/* 屏幕页面编号 */
+#define PAGE_MONITOR        1U          /* P1：温湿度 + 运行时间 */
+#define PAGE_INFO           2U          /* P2：本人姓名 / 学号 / 专业 */
+
+/* P2 显示内容：可改成自己的学号与专业 */
+#define STUDENT_NAME        "HE HONGYU"
+#define STUDENT_ID          "249051191034"
+#define STUDENT_MAJOR       "APPLIED PHYSICS"
+
 /* 任务优先级（0=空闲任务，最大 configMAX_PRIORITIES-1 = 4）
  * DHT11 单总线读位宽是 us 级时序，读的 ~5ms 内不能被别的任务抢占，
  * 所以 Task_Dht11 给最高优先级 4；它读完就阻塞等 2s，其余任务照常运行。 */
@@ -77,6 +94,7 @@
 #define PRIO_KEY            2U
 #define PRIO_LED            2U
 #define PRIO_BEEP           2U
+#define PRIO_GUI            1U
 #define PRIO_DHT            4U
 
 /* 任务栈大小（单位：字 = 4 字节） */
@@ -84,6 +102,7 @@
 #define STACK_KEY           128U
 #define STACK_LED           128U
 #define STACK_BEEP          128U
+#define STACK_GUI           1536U
 #define STACK_DHT           192U
 
 /* LED 颜色编号 */
@@ -116,6 +135,11 @@ static SemaphoreHandle_t s_uart_mutex;  /* 串口发送互斥锁（多个任务�
 
 static RingBuf_t         s_rx;          /* 串口接收环形缓冲：USART1 中断写，串口任务读 */
 static LineAsm_t         s_line;        /* 行组装：把字节拼成一条指令 */
+
+/* 供 GUI / 状态上报读取的共享状态（单字节读写天然原子） */
+static volatile uint8_t  s_led_state = COLOR_OFF;
+static volatile uint8_t  s_beep_on   = 0U;
+static volatile uint8_t  s_page      = PAGE_MONITOR;
 
 /* ======================= 延时辅助 ======================= */
 /* 把毫秒换算成 FreeRTOS 节拍（configTICK_RATE_HZ = 1000，1 节拍 = 1ms）。
@@ -379,11 +403,13 @@ static void Task_Led(void *pvParameters)
             if (msg.color == COLOR_OFF)
             {
                 color = COLOR_OFF;
+                s_led_state = COLOR_OFF;
                 LED_AllOff();
             }
             else if (color == msg.color)
             {
                 color = COLOR_OFF;
+                s_led_state = COLOR_OFF;
                 LED_AllOff();
                 if (msg.ack != 0U)
                 {
@@ -393,6 +419,7 @@ static void Task_Led(void *pvParameters)
             else
             {
                 color      = msg.color;
+                s_led_state = msg.color;
                 blink_on   = 1U;
                 last       = xTaskGetTickCount();
                 LED_Show(color, blink_on);
@@ -453,6 +480,7 @@ static void Task_Buzzer(void *pvParameters)
             {
                 BEEP_OFF();
             }
+            s_beep_on = on;
 
             if (msg.ack != 0U)
             {
@@ -473,12 +501,12 @@ typedef struct
     uint8_t       action;               /* 按下后的动作编号 */
 } Key_t;
 
-#define KEY_ACT_LED_RED     1U          /* K1：红灯闪烁开关 */
+#define KEY_ACT_PAGE        1U          /* K1：切换屏幕 P1/P2 */
 #define KEY_ACT_BEEP        2U          /* K2：蜂鸣器开关 */
 
 static Key_t s_keys[KEY_NUM] =
 {
-    { KEY1_PORT, KEY1_PIN, 0U, 0U, 0U, KEY_ACT_LED_RED },
+    { KEY1_PORT, KEY1_PIN, 0U, 0U, 0U, KEY_ACT_PAGE },
     { KEY2_PORT, KEY2_PIN, 0U, 0U, 0U, KEY_ACT_BEEP }
 };
 
@@ -498,12 +526,10 @@ static void Key_State_Init(void)
 /* 按键确认按下：通过队列通知对应任务（不在这里直接操作硬件） */
 static void Key_OnPress(uint8_t action)
 {
-    if (action == KEY_ACT_LED_RED)
+    if (action == KEY_ACT_PAGE)
     {
-        LedMsg_t msg;
-        msg.color = COLOR_R;
-        msg.ack   = 0U;
-        (void)xQueueSend(s_led_q, &msg, Ms_To_Ticks(10U));
+        /* K1 改为翻页：只在 P1 / P2 之间切换，具体重绘由 Task_Gui 完成 */
+        s_page = (uint8_t)((s_page == PAGE_MONITOR) ? PAGE_INFO : PAGE_MONITOR);
     }
     else if (action == KEY_ACT_BEEP)
     {
@@ -610,9 +636,37 @@ static void DHT11_PrintResult(uint8_t result, const Dht11_Data_t *d)
 static uint8_t      s_dht_result = 0xFFU;   /* 0xFF = 还没读过 */
 static Dht11_Data_t s_dht_data;
 
+/* 给 Task_Gui 用的显示快照（在 DHT 任务里关调度临界区一次性更新） */
+static volatile uint8_t s_show_valid = 0U;
+static volatile uint8_t s_show_t_neg = 0U;
+static volatile uint8_t s_show_t_int = 0U;
+static volatile uint8_t s_show_t_dec = 0U;
+static volatile uint8_t s_show_h_int = 0U;
+static volatile uint8_t s_show_h_dec = 0U;
+
+static void DHT11_UpdateSnapshot(uint8_t result)
+{
+    taskENTER_CRITICAL();
+    if (result == DHT11_OK)
+    {
+        s_show_valid = 1U;
+        s_show_t_neg = s_dht_data.temp_neg;
+        s_show_t_int = s_dht_data.temp_int;
+        s_show_t_dec = s_dht_data.temp_dec;
+        s_show_h_int = s_dht_data.humi_int;
+        s_show_h_dec = s_dht_data.humi_dec;
+    }
+    else
+    {
+        s_show_valid = 0U;
+    }
+    taskEXIT_CRITICAL();
+}
+
 static void DHT11_SampleAndPrint(void)
 {
     s_dht_result = Dht11_Read(&s_dht_data);
+    DHT11_UpdateSnapshot(s_dht_result);
     DHT11_PrintResult(s_dht_result, &s_dht_data);
 }
 
@@ -659,6 +713,375 @@ static void Task_Dht11(void *pvParameters)
     }
 }
 
+/* ======================= Task_Gui：STemWin 蓝底双页面 ======================= */
+#define UI_W                240
+#define UI_H                320
+
+#define COL_BG              0xFF0B2E73UL  /* P1/P2 蓝色背景 */
+#define COL_HDR             0xFF061A45UL  /* 顶栏 / 底栏深蓝 */
+#define COL_CARD            0xFF123F8CUL  /* 卡片蓝 */
+#define COL_CARD_DARK       0xFF0A2A66UL  /* 状态条 */
+#define COL_ACCENT          0xFF54D7FFUL  /* 青色强调 */
+#define COL_YELLOW          0xFFFFD34DUL
+#define COL_GREEN           0xFF59E38AUL
+#define COL_RED             0xFFFF6B6BUL
+#define COL_SUBTLE          0xFFB8C7E8UL
+
+/* “贺宏宇”三个字的 64x22 点阵（由微软雅黑粗体生成，1bpp） */
+#define NAME_BMP_W          64U
+#define NAME_BMP_H          22U
+static const uint32_t s_name_bmp[NAME_BMP_H][2] =
+    {
+    { 0x80000018U, 0x00000003U },
+    { 0x8007FBFFU, 0x00F00003U },
+    { 0xFF87FBFFU, 0x00F003FFU },
+    { 0xFF863B9CU, 0xFFFFF3FFU },
+    { 0xFF863B9CU, 0xFFFFF3FFU },
+    { 0x03863B8EU, 0xFFFFF380U },
+    { 0xE3863B8FU, 0xE0007380U },
+    { 0xF007F9F7U, 0xE0007000U },
+    { 0xFFE7F9F2U, 0x3FFFC7FFU },
+    { 0xFFE00000U, 0x3FFFC7FFU },
+    { 0xFFE3FFFCU, 0x3FFFC7FFU },
+    { 0x3C03FFFCU, 0x00E00000U },
+    { 0x9E03801CU, 0x00E00007U },
+    { 0x8E038E1CU, 0xFFFFF013U },
+    { 0xCF03871CU, 0xFFFFF03DU },
+    { 0xE7838F1CU, 0xFFFFF079U },
+    { 0xE3C03F80U, 0x00E00070U },
+    { 0x71E0FFC0U, 0x00E000E0U },
+    { 0xF8C7F1F0U, 0x00E001FFU },
+    { 0xFC4FC0FFU, 0x00FF03FFU },
+    { 0xFC0F003FU, 0x00FF03BFU },
+    { 0x0804000EU, 0x007E0080U },
+};
+
+static char *UI_AppendStr(char *p, const char *s)
+{
+    while (*s != '\0')
+    {
+        *p++ = *s++;
+    }
+    return p;
+}
+
+static char *UI_AppendU32(char *p, uint32_t v)
+{
+    char    tmp[10];
+    uint8_t n = 0U;
+
+    if (v == 0U)
+    {
+        *p++ = '0';
+        return p;
+    }
+    while (v > 0U)
+    {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    while (n > 0U)
+    {
+        *p++ = tmp[--n];
+    }
+    return p;
+}
+
+/* 温度文本，例如 "29.8 C" / "--.- C" */
+static void UI_FormatTemp(char *buf, uint8_t valid, uint8_t neg, uint8_t ti, uint8_t td)
+{
+    char *p = buf;
+
+    if (valid == 0U)
+    {
+        (void)UI_AppendStr(p, "--.- C");
+        return;
+    }
+    if (neg != 0U)
+    {
+        *p++ = '-';
+    }
+    p = UI_AppendU32(p, (uint32_t)ti);
+    *p++ = '.';
+    *p++ = (char)('0' + (td % 10U));
+    *p++ = ' ';
+    *p++ = 'C';
+    *p = '\0';
+}
+
+/* 湿度文本，例如 "18.0 %RH" / "--.- %RH" */
+static void UI_FormatHumi(char *buf, uint8_t valid, uint8_t hi, uint8_t hd)
+{
+    char *p = buf;
+
+    if (valid == 0U)
+    {
+        (void)UI_AppendStr(p, "--.- %RH");
+        return;
+    }
+    p = UI_AppendU32(p, (uint32_t)hi);
+    *p++ = '.';
+    *p++ = (char)('0' + (hd % 10U));
+    (void)UI_AppendStr(p, " %RH");
+}
+
+static void UI_DrawBitmapName(int x0, int y0, U32 color)
+{
+    uint8_t row;
+    uint8_t x;
+    uint8_t run_start;
+
+    GUI_SetColor(color);
+    for (row = 0U; row < NAME_BMP_H; row++)
+    {
+        x = 0U;
+        while (x < NAME_BMP_W)
+        {
+            if (((s_name_bmp[row][x >> 5] >> (x & 31U)) & 1U) != 0U)
+            {
+                run_start = x;
+                while ((x < NAME_BMP_W) &&
+                       (((s_name_bmp[row][x >> 5] >> (x & 31U)) & 1U) != 0U))
+                {
+                    x++;
+                }
+                GUI_FillRect(x0 + (int)run_start, y0 + (int)row,
+                             x0 + (int)x - 1, y0 + (int)row);
+            }
+            else
+            {
+                x++;
+            }
+        }
+    }
+}
+
+/* P1 静态框架：蓝底 + 顶栏 + 三张卡片 */
+static void UI_DrawPage1Static(void)
+{
+    GUI_SetBkColor(COL_BG);
+    GUI_Clear();
+
+    GUI_SetColor(COL_HDR);
+    GUI_FillRect(0, 0, UI_W - 1, 34);
+    GUI_SetColor(GUI_WHITE);
+    GUI_SetFont(&GUI_Font16_1);
+    GUI_DispStringAt("TEMP & HUMIDITY", 8, 8);
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("P1", 212, 10);
+
+    /* 状态条 */
+    GUI_SetColor(COL_CARD_DARK);
+    GUI_FillRoundedRect(8, 40, 231, 58, 4);
+    GUI_SetColor(COL_SUBTLE);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("DHT11", 14, 43);
+
+    /* 温度卡片 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRoundedRect(8, 64, 231, 142, 6);
+    GUI_SetColor(COL_ACCENT);
+    GUI_FillRect(8, 70, 12, 136);
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("TEMPERATURE", 22, 72);
+
+    /* 湿度卡片 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRoundedRect(8, 148, 231, 226, 6);
+    GUI_SetColor(COL_ACCENT);
+    GUI_FillRect(8, 154, 12, 220);
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("HUMIDITY", 22, 156);
+
+    /* 运行时间卡片 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRoundedRect(8, 232, 231, 286, 6);
+    GUI_SetColor(COL_ACCENT);
+    GUI_FillRect(8, 238, 12, 280);
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("RUN TIME (SECONDS)", 22, 237);
+
+    /* 底栏提示 */
+    GUI_SetColor(COL_HDR);
+    GUI_FillRect(0, 292, UI_W - 1, UI_H - 1);
+    GUI_SetColor(COL_SUBTLE);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringHCenterAt("K1: PAGE   K2: BEEP", UI_W / 2, 299);
+}
+
+static void UI_UpdatePage1Dynamic(uint8_t valid, uint8_t neg, uint8_t ti, uint8_t td,
+                                  uint8_t hi, uint8_t hd, uint32_t run_s)
+{
+    char buf[20];
+    char *p;
+
+    /* 状态条 */
+    GUI_SetColor(COL_CARD_DARK);
+    GUI_FillRect(70, 41, 229, 57);
+    GUI_SetFont(&GUI_Font13B_1);
+    if (valid != 0U)
+    {
+        GUI_SetColor(COL_GREEN);
+        GUI_DispStringAt("ONLINE", 72, 43);
+    }
+    else
+    {
+        GUI_SetColor(COL_YELLOW);
+        GUI_DispStringAt("WAITING / ERROR", 72, 43);
+    }
+
+    /* 温度 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRect(20, 92, 224, 136);
+    UI_FormatTemp(buf, valid, neg, ti, td);
+    GUI_SetColor(valid ? COL_YELLOW : COL_SUBTLE);
+    GUI_SetFont(&GUI_Font32B_1);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 98);
+
+    /* 湿度 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRect(20, 176, 224, 220);
+    UI_FormatHumi(buf, valid, hi, hd);
+    GUI_SetColor(valid ? COL_ACCENT : COL_SUBTLE);
+    GUI_SetFont(&GUI_Font32B_1);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 182);
+
+    /* 运行秒数 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRect(20, 254, 224, 282);
+    p = buf;
+    p = UI_AppendU32(p, run_s);
+    (void)UI_AppendStr(p, " s");
+    GUI_SetColor(GUI_WHITE);
+    GUI_SetFont(&GUI_Font24B_1);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 254);
+}
+
+/* P2 静态页面：个人姓名 / 学号 / 专业 */
+static void UI_DrawPage2Static(void)
+{
+    GUI_SetBkColor(COL_BG);
+    GUI_Clear();
+
+    GUI_SetColor(COL_HDR);
+    GUI_FillRect(0, 0, UI_W - 1, 34);
+    GUI_SetColor(GUI_WHITE);
+    GUI_SetFont(&GUI_Font16_1);
+    GUI_DispStringAt("STUDENT INFO", 8, 8);
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("P2", 212, 10);
+
+    GUI_SetColor(COL_CARD);
+    GUI_FillRoundedRect(8, 46, 231, 282, 8);
+    GUI_SetColor(COL_ACCENT);
+    GUI_FillRect(30, 54, 209, 56);
+
+    /* 中文姓名点阵 */
+    UI_DrawBitmapName((UI_W - (int)NAME_BMP_W) / 2, 70, GUI_WHITE);
+
+    GUI_SetColor(COL_ACCENT);
+    GUI_FillRect(58, 104, 181, 106);
+
+    GUI_SetColor(GUI_WHITE);
+    GUI_SetFont(&GUI_Font24B_1);
+    GUI_DispStringHCenterAt(STUDENT_NAME, UI_W / 2, 116);
+
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("STUDENT ID", 28, 164);
+    GUI_SetColor(GUI_WHITE);
+    GUI_SetFont(&GUI_Font16_1);
+    GUI_DispStringAt(STUDENT_ID, 28, 180);
+
+    GUI_SetColor(COL_ACCENT);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringAt("MAJOR", 28, 208);
+    GUI_SetColor(GUI_WHITE);
+    GUI_SetFont(&GUI_Font16_1);
+    GUI_DispStringAt(STUDENT_MAJOR, 28, 224);
+
+    GUI_SetColor(COL_YELLOW);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringHCenterAt("MY OWN WORK", UI_W / 2, 258);
+
+    GUI_SetColor(COL_HDR);
+    GUI_FillRect(0, 292, UI_W - 1, UI_H - 1);
+    GUI_SetColor(COL_SUBTLE);
+    GUI_SetFont(&GUI_Font13B_1);
+    GUI_DispStringHCenterAt("K1: BACK TO P1   K2: BEEP", UI_W / 2, 299);
+}
+
+static void Task_Gui(void *pvParameters)
+{
+    uint8_t  drawn_page = 0U;
+    uint8_t  page;
+    uint8_t  valid;
+    uint8_t  neg, ti, td, hi, hd;
+    uint8_t  last_valid = 0xFFU;
+    uint8_t  last_neg = 0U, last_ti = 0U, last_td = 0U, last_hi = 0U, last_hd = 0U;
+    uint32_t run_s;
+    uint32_t last_run = 0xFFFFFFFFUL;
+
+    (void)pvParameters;
+
+    GUI_Init();
+    UART_SendStr("LCD: READY\r\n");
+
+    for (;;)
+    {
+        page = s_page;
+        if (page != drawn_page)
+        {
+            if (page == PAGE_MONITOR)
+            {
+                UI_DrawPage1Static();
+            }
+            else
+            {
+                UI_DrawPage2Static();
+            }
+            drawn_page = page;
+            last_valid = 0xFFU;             /* 强制刷新 P1 动态数据 */
+            UART_SendStr((page == PAGE_MONITOR) ? "PAGE=1\r\n" : "PAGE=2\r\n");
+        }
+
+        if (drawn_page == PAGE_MONITOR)
+        {
+            taskENTER_CRITICAL();
+            valid = s_show_valid;
+            neg   = s_show_t_neg;
+            ti    = s_show_t_int;
+            td    = s_show_t_dec;
+            hi    = s_show_h_int;
+            hd    = s_show_h_dec;
+            taskEXIT_CRITICAL();
+
+            run_s = (uint32_t)(xTaskGetTickCount() / Ms_To_Ticks(1000U));
+            if ((valid != last_valid) || (neg != last_neg) ||
+                (ti != last_ti) || (td != last_td) ||
+                (hi != last_hi) || (hd != last_hd) ||
+                (run_s != last_run))
+            {
+                UI_UpdatePage1Dynamic(valid, neg, ti, td, hi, hd, run_s);
+                last_valid = valid;
+                last_neg   = neg;
+                last_ti    = ti;
+                last_td    = td;
+                last_hi    = hi;
+                last_hd    = hd;
+                last_run   = run_s;
+            }
+        }
+
+        vTaskDelay(Ms_To_Ticks(100U));
+    }
+}
+
 /* ======================= Task_Serial：指令接收 / 解析 / 分发 ======================= */
 typedef enum
 {
@@ -669,6 +1092,7 @@ typedef enum
     CMD_BEEP,
     CMD_DHT,
     CMD_ALL_OFF,
+    CMD_PAGE,
     CMD_HELP
 } CmdId_t;
 
@@ -691,6 +1115,9 @@ static const CmdAlias_t CMD_ALIAS[] =
     { "0",     (uint8_t)CMD_ALL_OFF },
     { "off",   (uint8_t)CMD_ALL_OFF },
     { "all",   (uint8_t)CMD_ALL_OFF },
+    { "p",     (uint8_t)CMD_PAGE    },
+    { "page",  (uint8_t)CMD_PAGE    },
+    { "next",  (uint8_t)CMD_PAGE    },
     { "?",     (uint8_t)CMD_HELP    },
     { "help",  (uint8_t)CMD_HELP    }
 };
@@ -742,8 +1169,11 @@ static void CMD_Exec(const char *cmd)
         CMD_SendBeep(BEEP_ACT_OFF, 0U);
         UART_SendStr("ALL:OFF\r\n");
         break;
+    case CMD_PAGE:
+        s_page = (uint8_t)((s_page == PAGE_MONITOR) ? PAGE_INFO : PAGE_MONITOR);
+        break;
     case CMD_HELP:
-        UART_SendStr("1=RED 2=GREEN 3=BLUE 4=BEEP 5=DHT 0=OFF\r\n");
+        UART_SendStr("1=RED 2=GREEN 3=BLUE 4=BEEP 5=DHT 0=OFF P=PAGE\r\n");
         break;
     default:
         UART_SendStr("ERR:UNKNOWN\r\n");
@@ -758,10 +1188,12 @@ static void Task_Serial(void *pvParameters)
     uint8_t  result;
     uint8_t  frame_any = 0U;
     TickType_t rx_last = 0;
+    TickType_t stat_last;
 
     (void)pvParameters;
 
     UART_SendStr("Ready. FreeRTOS\r\n");
+    stat_last = xTaskGetTickCount();
 
     for (;;)
     {
@@ -792,6 +1224,39 @@ static void Task_Serial(void *pvParameters)
             }
         }
 
+        /* 每秒给上位机发一条状态：运行秒数 / 页面 / LED / 蜂鸣器 */
+        if ((TickType_t)(xTaskGetTickCount() - stat_last) >= Ms_To_Ticks(1000U))
+        {
+            stat_last = xTaskGetTickCount();
+            if (Uart_Lock() != 0U)
+            {
+                UART_PutsRaw("STAT:RUN=");
+                UART_PutURaw((uint32_t)(stat_last / Ms_To_Ticks(1000U)));
+                UART_PutsRaw("s,PAGE=P");
+                UART_PutURaw((uint32_t)s_page);
+                UART_PutsRaw(",LED=");
+                if (s_led_state == COLOR_R)
+                {
+                    UART_PutsRaw("RED");
+                }
+                else if (s_led_state == COLOR_G)
+                {
+                    UART_PutsRaw("GREEN");
+                }
+                else if (s_led_state == COLOR_B)
+                {
+                    UART_PutsRaw("BLUE");
+                }
+                else
+                {
+                    UART_PutsRaw("OFF");
+                }
+                UART_PutsRaw(",BEEP=");
+                UART_PutsRaw((s_beep_on != 0U) ? "ON\r\n" : "OFF\r\n");
+                Uart_Unlock();
+            }
+        }
+
         vTaskDelay(Ms_To_Ticks(5U));
     }
 }
@@ -802,9 +1267,13 @@ int main(void)
     /* FreeRTOS 要求所有中断用抢占优先级分组（4 位全作抢占优先级） */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
 
+    /* STemWin 校验需要 CRC 时钟（野火官方移植模板要求） */
+    RCC_AHBPeriphClockCmd(RCC_AHBPeriph_CRC, ENABLE);
+
     GPIO_All_Init();
     LED_PWM_Init();
     Dht11_Init();
+    ILI9341_Init();                     /* 点亮 LCD 并读 ID，GUI_Init 后显示页面 */
 
     RingBuf_Init(&s_rx);
     LineAsm_Init(&s_line);
@@ -829,6 +1298,7 @@ int main(void)
     (void)xTaskCreate(Task_Led,    "LED",    STACK_LED,    NULL, PRIO_LED,    NULL);
     (void)xTaskCreate(Task_Buzzer, "BEEP",   STACK_BEEP,   NULL, PRIO_BEEP,   NULL);
     (void)xTaskCreate(Task_Dht11,  "DHT11",  STACK_DHT,    NULL, PRIO_DHT,    NULL);
+    (void)xTaskCreate(Task_Gui,    "GUI",    STACK_GUI,    NULL, PRIO_GUI,    NULL);
 
     vTaskStartScheduler();              /* 启动调度器，正常情况下不会返回 */
 

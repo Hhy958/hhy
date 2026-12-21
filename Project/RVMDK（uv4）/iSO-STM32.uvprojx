@@ -1,4 +1,4 @@
-<?xml version='1.0' encoding='UTF-8'?>
+<?xml version='1.0' encoding='utf-8'?>
 <Project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="project_projx.xsd">
 
   <SchemaVersion>2.1</SchemaVersion>
@@ -367,9 +367,9 @@
             <v6LangP>0</v6LangP>
             <VariousControls>
               <MiscControls />
-              <Define>STM32F10X_HD, USE_STDPERIPH_DRIVER</Define>
+              <Define>STM32F10X_HD, USE_STDPERIPH_DRIVER, OS_SUPPORT</Define>
               <Undefine />
-              <IncludePath>..\..\Libraries\CMSIS;..\..\User;..\..\Libraries\FWlib\inc;..\..\User\Led;..\..\User\SysTick;..\..\User\usart;..\..\User\ds18b20;..\..\User\Key;..\..\User\beep;..\..\User\lcd;..\..\FreeRTOS\Source\include;..\..\FreeRTOS\Source\portable\RVDS\ARM_CM3</IncludePath>
+              <IncludePath>..\..\Libraries\CMSIS;..\..\User;..\..\Libraries\FWlib\inc;..\..\User\Led;..\..\User\SysTick;..\..\User\usart;..\..\User\ds18b20;..\..\User\Key;..\..\User\beep;..\..\User\lcd;..\..\FreeRTOS\Source\include;..\..\FreeRTOS\Source\portable\RVDS\ARM_CM3;..\..\STemWin\inc;..\..\STemWin\Config</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -482,7 +482,7 @@
               <FileType>1</FileType>
               <FilePath>..\..\Libraries\FWlib\src\stm32f10x_usart.c</FilePath>
             </File>
-          </Files>
+          <File><FileName>stm32f10x_fsmc.c</FileName><FileType>1</FileType><FilePath>..\..\Libraries\FWlib\src\stm32f10x_fsmc.c</FilePath></File></Files>
         </Group>
         <Group>
           <GroupName>USER</GroupName>
@@ -556,7 +556,7 @@
               <FileName>main_K1K2.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\main_K1K2.c</FilePath>
-            <FileOption>
+              <FileOption>
                 <CommonProperty>
                   <UseCPPCompiler>2</UseCPPCompiler>
                   <RVCTCodeConst>0</RVCTCodeConst>
@@ -702,7 +702,7 @@
                 </FileArmAds>
               </FileOption>
             </File>
-<File>
+            <File>
               <FileName>main_TWO.K1K2.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\User\main_TWO.K1K2.c</FilePath>
@@ -827,9 +827,49 @@
               <FileType>5</FileType>
               <FilePath>..\..\User\stm32f10x_it.h</FilePath>
             </File>
-          <File><FileName>main_freertos.c</FileName><FileType>1</FileType><FilePath>..\..\User\main_freertos.c</FilePath></File><File><FileName>FreeRTOSConfig.h</FileName><FileType>5</FileType><FilePath>..\..\User\FreeRTOSConfig.h</FilePath></File></Files>
+            <File>
+              <FileName>main_freertos.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\main_freertos.c</FilePath>
+            </File>
+            <File>
+              <FileName>FreeRTOSConfig.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\FreeRTOSConfig.h</FilePath>
+            </File>
+          </Files>
         </Group>
-      <Group><GroupName>FREERTOS</GroupName><Files><File><FileName>tasks.c</FileName><FileType>1</FileType><FilePath>..\..\FreeRTOS\Source\tasks.c</FilePath></File><File><FileName>list.c</FileName><FileType>1</FileType><FilePath>..\..\FreeRTOS\Source\list.c</FilePath></File><File><FileName>queue.c</FileName><FileType>1</FileType><FilePath>..\..\FreeRTOS\Source\queue.c</FilePath></File><File><FileName>heap_4.c</FileName><FileType>1</FileType><FilePath>..\..\FreeRTOS\Source\portable\MemMang\heap_4.c</FilePath></File><File><FileName>port.c</FileName><FileType>1</FileType><FilePath>..\..\FreeRTOS\Source\portable\RVDS\ARM_CM3\port.c</FilePath></File></Files></Group></Groups>
+        <Group>
+          <GroupName>FREERTOS</GroupName>
+          <Files>
+            <File>
+              <FileName>tasks.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\FreeRTOS\Source\tasks.c</FilePath>
+            </File>
+            <File>
+              <FileName>list.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\FreeRTOS\Source\list.c</FilePath>
+            </File>
+            <File>
+              <FileName>queue.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\FreeRTOS\Source\queue.c</FilePath>
+            </File>
+            <File>
+              <FileName>heap_4.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\FreeRTOS\Source\portable\MemMang\heap_4.c</FilePath>
+            </File>
+            <File>
+              <FileName>port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\FreeRTOS\Source\portable\RVDS\ARM_CM3\port.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+      <Group><GroupName>LCD</GroupName><Files><File><FileName>bsp_ili9341_lcd.c</FileName><FileType>1</FileType><FilePath>..\..\User\lcd\bsp_ili9341_lcd.c</FilePath></File><File><FileName>bsp_ili9341_lcd.h</FileName><FileType>5</FileType><FilePath>..\..\User\lcd\bsp_ili9341_lcd.h</FilePath></File></Files></Group><Group><GroupName>STemWIN</GroupName><Files><File><FileName>GUIConf.c</FileName><FileType>1</FileType><FilePath>..\..\STemWin\Config\GUIConf.c</FilePath></File><File><FileName>GUIConf.h</FileName><FileType>5</FileType><FilePath>..\..\STemWin\Config\GUIConf.h</FilePath></File><File><FileName>LCDConf.h</FileName><FileType>5</FileType><FilePath>..\..\STemWin\Config\LCDConf.h</FilePath></File><File><FileName>LCDConf_FlexColor.c</FileName><FileType>1</FileType><FilePath>..\..\STemWin\Config\LCDConf_FlexColor.c</FilePath></File><File><FileName>GUI_X_FreeRTOS.c</FileName><FileType>1</FileType><FilePath>..\..\STemWin\OS\GUI_X_FreeRTOS.c</FilePath></File><File><FileName>STemWin_CM3_OS_wc16_ARGB.a</FileName><FileType>4</FileType><FilePath>..\..\STemWin\Lib\STemWin_CM3_OS_wc16_ARGB.a</FilePath></File></Files></Group></Groups>
     </Target>
   </Targets>
 

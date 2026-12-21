@@ -24,7 +24,7 @@
 #define configTICK_RATE_HZ                      ((TickType_t)1000)  /* 1ms 一个节拍 */
 #define configMAX_PRIORITIES                    (5)
 #define configMINIMAL_STACK_SIZE                ((unsigned short)128)
-#define configTOTAL_HEAP_SIZE                   ((size_t)(10 * 1024)) /* heap_4 共 10KB */
+#define configTOTAL_HEAP_SIZE                   ((size_t)(16 * 1024)) /* heap_4 共 16KB（新增 GUI 任务与 STemWin 互斥锁） */
 #define configMAX_TASK_NAME_LEN                 (16)
 #define configUSE_TRACE_FACILITY                0
 #define configUSE_16_BIT_TICKS                  0
