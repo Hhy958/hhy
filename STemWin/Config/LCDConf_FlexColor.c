@@ -5,12 +5,6 @@
 #define XSIZE_PHYS  240
 #define YSIZE_PHYS  320
 
-/* XPT2046 原厂标定参数（野火指南者 3.2 寸屏，横竖方向与显示一致） */
-#define TOUCH_AD_TOP     3670
-#define TOUCH_AD_BOTTOM  223
-#define TOUCH_AD_LEFT    208
-#define TOUCH_AD_RIGHT   3492
-
 #ifndef VXSIZE_PHYS
   #define VXSIZE_PHYS XSIZE_PHYS
 #endif
@@ -76,13 +70,6 @@ void LCD_X_Config(void)
     GUIDRV_FlexColor_SetFunc(pDevice, &PortAPI,
                              GUIDRV_FLEXCOLOR_F66709,
                              GUIDRV_FLEXCOLOR_M16C0B16);
-
-    /* 触摸方向与 LCD 镜像方向保持一致，再写入 XPT2046 原厂标定值 */
-    GUI_TOUCH_SetOrientation((unsigned)((GUI_MIRROR_X * LCD_GetMirrorXEx(0)) |
-                                        (GUI_MIRROR_Y * LCD_GetMirrorYEx(0)) |
-                                        (GUI_SWAP_XY  * LCD_GetSwapXYEx(0))));
-    GUI_TOUCH_Calibrate(GUI_COORD_X, 0, XSIZE_PHYS - 1, TOUCH_AD_RIGHT, TOUCH_AD_LEFT);
-    GUI_TOUCH_Calibrate(GUI_COORD_Y, 0, YSIZE_PHYS - 1, TOUCH_AD_BOTTOM, TOUCH_AD_TOP);
 }
 
 int LCD_X_DisplayDriver(unsigned LayerIndex, unsigned Cmd, void *pData)
