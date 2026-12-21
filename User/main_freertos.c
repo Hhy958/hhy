@@ -17,9 +17,12 @@
  *                           读位宽是 us 级时序、不能被其他任务抢占，读完即阻塞让出 CPU；
  *                           经串口打印 TEMP / HUMI，并把温湿度快照给 GUI 任务显示
  *   Task_Gui    (优先级 1)  STemWin 5.44 + ILI9341(FSMC)；蓝底界面 P1 显示温度/湿度/
- *                           运行秒数，P2 显示本人姓名/学号/专业信息
+ *                          计步数/运行秒数，P2 显示本人姓名/学号/专业信息
  *   Task_Touch  (优先级 2)  每 10ms 调用 GUI_TOUCH_Exec() 扫描 XPT2046 触摸屏；
  *                           Task_Gui 检测屏幕按钮按下后切换 P1/P2 页面
+ *   Task_Step   (优先级 2)  每 10ms 读一次 MPU6050 三轴加速度（软件 I2C：PB6/PB7），
+ *                           通过合加速度峰值 + 回低阈值 + 280ms 锁定实现晃动计步，
+ *                           步数实时显示到 P1 屏幕并可通过串口查询/清零
  *
  * 时间管理 :
  *   所有延时 / 超时均使用 FreeRTOS 节拍（SysTick 1ms）：
@@ -30,7 +33,8 @@
  *   3/b/blue 蓝 200ms 闪烁开关       4/beep     蜂鸣器开关
  *   5/dht/th 立即查询温湿度          0/off/all  全部关闭
  *   p/page/next 切换屏幕 P1/P2       ?/help     打印指令表
- *   串口每秒上报 STAT:RUN=xxs,PAGE=P1,LED=OFF,BEEP=OFF
+ *   6/step/steps 查询当前计步数      c/clear    计步数清零
+ *   串口每秒上报 STAT:RUN=xxs,PAGE=P1,LED=OFF,BEEP=OFF,MPU=OK,STEP=0
  *
  * 硬件引脚（依据《野火_指南者原理图_2020-05-06》） :
  *   LED   : PB5=TIM3_CH2(部分重映射)红、PB0=TIM3_CH3 绿、PB1=TIM3_CH4 蓝（共阳极，低有效）
@@ -40,6 +44,7 @@
  *   USART1: PA9=TX、PA10=RX，经 CH340 连 PC
  *   LCD   : FSMC 16bit 并口（PD/PE 口），背光 PD12，复位 PE1，3.2 寸 240x320
  *   TOUCH : XPT2046 软件 SPI（CS=PD13、CLK=PE0、MOSI=PE2、MISO=PE3、PENIRQ=PE4）
+ *   MPU6050: 软件 I2C，SCL=PB6、SDA=PB7，7 位地址 0x68（AD0=0）
  *
  * 版本记录 :
  *   V1.0  2026-12-17  把原裸机版 5 个功能移植为 5 个 FreeRTOS 任务，
@@ -48,6 +53,8 @@
  *                     P2 本人信息），K1 改为翻页；串口增加翻页指令与状态上报
  *   V2.1  2026-12-21  蜂鸣器改用 TIM1_CH1 PWM 驱动避免无源/阈值问题；加入 XPT2046
  *                     触摸，P1/P2 底部增加屏幕按钮，点一下即可切页
+ *   V2.2  2026-12-21  接入 MPU6050 软件 I2C（PB6=SCL、PB7=SDA）实现晃动计步，
+ *                     P1 同屏显示温湿度 + 计步数，串口增加 STEP 查询/清零与状态字段
  ******************************************************************************/
 #include "stm32f10x.h"
 #include "FreeRTOS.h"
@@ -56,6 +63,7 @@
 #include "semphr.h"
 #include "uart_cmd.h"
 #include "dht11.h"
+#include "mpu6050.h"
 #include "GUI.h"
 #include "bsp_ili9341_lcd.h"
 #include "bsp_xpt2046_lcd.h"
@@ -85,6 +93,14 @@
 #define DHT11_PERIOD_MS     2000U       /* DHT11 两次读取至少间隔 2s */
 #define DHT11_FIRST_MS      2000U       /* 上电后等 2s 再读第一次 */
 
+#define STEP_SAMPLE_MS      10U         /* MPU6050 每 10ms 读一次（100Hz） */
+#define STEP_RETRY_MS       2000U       /* 传感器未就绪时每 2s 重试初始化 */
+#define STEP_LOCKOUT_MS     280U        /* 两步之间至少间隔 280ms，防一次晃动多次计数 */
+#define STEP_TRIG_RAW       18432       /* 合加速度 > 1.125g 认为晃了一下 */
+#define STEP_REARM_RAW      14336       /* 回落到 0.875g 以下才允许下一步 */
+#define STEP_TRIG_SQ        ((int64_t)STEP_TRIG_RAW * (int64_t)STEP_TRIG_RAW)
+#define STEP_REARM_SQ       ((int64_t)STEP_REARM_RAW * (int64_t)STEP_REARM_RAW)
+
 /* 屏幕页面编号 */
 #define PAGE_MONITOR        1U          /* P1：温湿度 + 运行时间 */
 #define PAGE_INFO           2U          /* P2：本人姓名 / 学号 / 专业 */
@@ -104,6 +120,7 @@
 #define PRIO_TOUCH          2U
 #define PRIO_GUI            1U
 #define PRIO_DHT            4U
+#define PRIO_STEP           2U
 
 /* 任务栈大小（单位：字 = 4 字节） */
 #define STACK_SERIAL        256U
@@ -113,6 +130,7 @@
 #define STACK_TOUCH         192U
 #define STACK_GUI           1536U
 #define STACK_DHT           192U
+#define STACK_STEP          256U
 
 /* LED 颜色编号 */
 #define COLOR_OFF           0U
@@ -149,6 +167,8 @@ static LineAsm_t         s_line;        /* 行组装：把字节拼成一条指�
 static volatile uint8_t  s_led_state = COLOR_OFF;
 static volatile uint8_t  s_beep_on   = 0U;
 static volatile uint8_t  s_page      = PAGE_MONITOR;
+static volatile uint32_t s_step_count = 0U;   /* 走动/晃动累计步数 */
+static volatile uint8_t  s_mpu_ok     = 0U;   /* 1=MPU6050 已初始化且读取正常 */
 
 /* ======================= 延时辅助 ======================= */
 /* 把毫秒换算成 FreeRTOS 节拍（configTICK_RATE_HZ = 1000，1 节拍 = 1ms）。
@@ -750,6 +770,103 @@ static void Task_Dht11(void *pvParameters)
     }
 }
 
+/* ======================= Task_Step：MPU6050 晃动计步 ======================= */
+static void STEP_PrintCount(void)
+{
+    if (Uart_Lock() != 0U)
+    {
+        UART_PutsRaw("STEP:");
+        UART_PutURaw(s_step_count);
+        UART_PutsRaw("\r\n");
+        Uart_Unlock();
+    }
+}
+
+/* 每 10ms 采一次三轴加速度，用合加速度模长做峰值检测（与模块安装方向无关）：
+ *   1) 合加速度超过 1.125g，且距上一步 >= 280ms  -> 步数 +1，锁住等待回摆
+ *   2) 合加速度回落到 0.875g 以下                 -> 重新允许下一步
+ * 静止时合加速度约 1g，处在回差窗口内，不会误计数；晃一下产生 >1.125g 峰值再回摆
+ * 低于 0.875g，正好走一步计一步。 */
+static void Task_Step(void *pvParameters)
+{
+    int16_t  ax, ay, az;
+    int64_t  mag2;
+    uint8_t  armed = 1U;
+    uint8_t  wait_printed = 0U;
+    uint8_t  err_printed = 0U;
+    TickType_t last_wakeup = xTaskGetTickCount();
+    TickType_t last_retry  = last_wakeup;
+    TickType_t last_step   = last_wakeup;
+    TickType_t now;
+
+    (void)pvParameters;
+
+    for (;;)
+    {
+        vTaskDelayUntil(&last_wakeup, Ms_To_Ticks(STEP_SAMPLE_MS));
+        now = xTaskGetTickCount();
+
+        if (s_mpu_ok == 0U)
+        {
+            /* 传感器掉线或上电未就绪：每 2s 重试一次，不影响其他任务 */
+            if ((TickType_t)(now - last_retry) < Ms_To_Ticks(STEP_RETRY_MS))
+            {
+                continue;
+            }
+            last_retry = now;
+
+            if (MPU6050_Init() == MPU6050_OK)
+            {
+                s_mpu_ok = 1U;
+                armed = 1U;
+                wait_printed = 0U;
+                err_printed = 0U;
+                last_step = now;
+                UART_SendStr("MPU6050: READY\r\n");
+            }
+            else if (wait_printed == 0U)
+            {
+                UART_SendStr("MPU6050: WAIT (check PB6/PB7)\r\n");
+                wait_printed = 1U;
+            }
+            continue;
+        }
+
+        if (MPU6050_ReadAccel(&ax, &ay, &az) != MPU6050_OK)
+        {
+            s_mpu_ok = 0U;
+            last_retry = now;
+            if (err_printed == 0U)
+            {
+                UART_SendStr("MPU6050: READ ERROR\r\n");
+                err_printed = 1U;
+            }
+            continue;
+        }
+        err_printed = 0U;
+
+        mag2 = (int64_t)ax * (int64_t)ax +
+               (int64_t)ay * (int64_t)ay +
+               (int64_t)az * (int64_t)az;
+
+        if (armed != 0U)
+        {
+            if ((mag2 >= STEP_TRIG_SQ) &&
+                ((TickType_t)(now - last_step) >= Ms_To_Ticks(STEP_LOCKOUT_MS)))
+            {
+                armed = 0U;
+                last_step = now;
+                s_step_count++;
+                STEP_PrintCount();
+            }
+        }
+        else if (mag2 <= STEP_REARM_SQ)
+        {
+            armed = 1U;
+        }
+    }
+}
+
 /* ======================= Task_Gui：STemWin 蓝底双页面 ======================= */
 #define UI_W                240
 #define UI_H                320
@@ -910,7 +1027,7 @@ static void UI_DrawPageButton(const char *text)
     GUI_DispStringHCenterAt(text, UI_W / 2, 271);
 }
 
-/* P1 静态框架：蓝底 + 顶栏 + 三张卡片 + 底部触摸按钮 */
+/* P1 静态框架：蓝底 + 顶栏 + 温度/湿度/计步三张卡片 + 底部触摸按钮 */
 static void UI_DrawPage1Static(void)
 {
     GUI_SetBkColor(COL_BG);
@@ -920,44 +1037,41 @@ static void UI_DrawPage1Static(void)
     GUI_FillRect(0, 0, UI_W - 1, 34);
     GUI_SetColor(GUI_WHITE);
     GUI_SetFont(&GUI_Font16_1);
-    GUI_DispStringAt("TEMP & HUMIDITY", 8, 8);
+    GUI_DispStringAt("DHT11 + MPU6050", 8, 8);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
     GUI_DispStringAt("P1", 212, 10);
 
-    /* 状态条 */
+    /* 状态条：运行时动态画 RUN 秒数和 MPU6050 状态 */
     GUI_SetColor(COL_CARD_DARK);
     GUI_FillRoundedRect(8, 38, 231, 56, 4);
-    GUI_SetColor(COL_SUBTLE);
-    GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("DHT11", 14, 41);
 
-    /* 温度卡片 */
+    /* 温度卡片 60..122 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 60, 231, 132, 6);
+    GUI_FillRoundedRect(8, 60, 231, 122, 6);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(8, 66, 12, 126);
+    GUI_FillRect(8, 66, 12, 116);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("TEMPERATURE", 22, 66);
+    GUI_DispStringAt("TEMPERATURE", 22, 63);
 
-    /* 湿度卡片 */
+    /* 湿度卡片 126..188 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 136, 231, 208, 6);
+    GUI_FillRoundedRect(8, 126, 231, 188, 6);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(8, 142, 12, 202);
+    GUI_FillRect(8, 132, 12, 182);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("HUMIDITY", 22, 142);
+    GUI_DispStringAt("HUMIDITY", 22, 129);
 
-    /* 运行时间卡片：标题在左，秒数在右 */
+    /* 计步卡片 192..252 */
     GUI_SetColor(COL_CARD);
-    GUI_FillRoundedRect(8, 212, 231, 250, 6);
+    GUI_FillRoundedRect(8, 192, 231, 252, 6);
     GUI_SetColor(COL_ACCENT);
-    GUI_FillRect(8, 216, 12, 246);
+    GUI_FillRect(8, 198, 12, 246);
     GUI_SetColor(COL_ACCENT);
     GUI_SetFont(&GUI_Font13B_1);
-    GUI_DispStringAt("RUN TIME (s)", 22, 226);
+    GUI_DispStringAt("STEPS (MPU6050)", 22, 198);
 
     /* 屏幕按钮 + 底部提示 */
     UI_DrawPageButton("SWITCH TO P2 >");
@@ -969,53 +1083,53 @@ static void UI_DrawPage1Static(void)
 }
 
 static void UI_UpdatePage1Dynamic(uint8_t valid, uint8_t neg, uint8_t ti, uint8_t td,
-                                  uint8_t hi, uint8_t hd, uint32_t run_s)
+                                  uint8_t hi, uint8_t hd, uint32_t run_s,
+                                  uint32_t steps, uint8_t mpu_ok)
 {
-    char buf[20];
+    char buf[24];
     char *p;
     int  x;
 
-    /* 状态条 */
+    /* 状态条：左侧运行秒数，右侧 MPU6050 在线状态 */
     GUI_SetColor(COL_CARD_DARK);
-    GUI_FillRect(68, 39, 229, 55);
+    GUI_FillRect(12, 39, 227, 55);
     GUI_SetFont(&GUI_Font13B_1);
-    if (valid != 0U)
-    {
-        GUI_SetColor(COL_GREEN);
-        GUI_DispStringAt("ONLINE", 72, 41);
-    }
-    else
-    {
-        GUI_SetColor(COL_YELLOW);
-        GUI_DispStringAt("WAITING / ERROR", 72, 41);
-    }
-
-    /* 温度 */
-    GUI_SetColor(COL_CARD);
-    GUI_FillRect(20, 82, 224, 128);
-    UI_FormatTemp(buf, valid, neg, ti, td);
-    GUI_SetColor(valid ? COL_YELLOW : COL_SUBTLE);
-    GUI_SetFont(&GUI_Font32B_1);
-    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 86);
-
-    /* 湿度 */
-    GUI_SetColor(COL_CARD);
-    GUI_FillRect(20, 158, 224, 204);
-    UI_FormatHumi(buf, valid, hi, hd);
-    GUI_SetColor(valid ? COL_ACCENT : COL_SUBTLE);
-    GUI_SetFont(&GUI_Font32B_1);
-    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 162);
-
-    /* 运行秒数（右对齐） */
-    GUI_SetColor(COL_CARD);
-    GUI_FillRect(130, 216, 224, 246);
+    GUI_SetColor(COL_SUBTLE);
+    GUI_DispStringAt("RUN", 14, 41);
     p = buf;
     p = UI_AppendU32(p, run_s);
     (void)UI_AppendStr(p, " s");
     GUI_SetColor(GUI_WHITE);
-    GUI_SetFont(&GUI_Font24B_1);
+    GUI_DispStringAt(buf, 44, 41);
+    GUI_SetColor((mpu_ok != 0U) ? COL_GREEN : COL_YELLOW);
+    GUI_DispStringAt((mpu_ok != 0U) ? "MPU:OK" : "MPU:--", 172, 41);
+
+    /* 温度 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRect(20, 78, 226, 120);
+    UI_FormatTemp(buf, valid, neg, ti, td);
+    GUI_SetColor(valid ? COL_YELLOW : COL_SUBTLE);
+    GUI_SetFont(&GUI_Font32B_1);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 80);
+
+    /* 湿度 */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRect(20, 144, 226, 186);
+    UI_FormatHumi(buf, valid, hi, hd);
+    GUI_SetColor(valid ? COL_ACCENT : COL_SUBTLE);
+    GUI_SetFont(&GUI_Font32B_1);
+    GUI_DispStringHCenterAt(buf, UI_W / 2 + 4, 148);
+
+    /* 计步数（右对齐，大号数字，晃一下 +1） */
+    GUI_SetColor(COL_CARD);
+    GUI_FillRect(100, 212, 226, 250);
+    p = buf;
+    p = UI_AppendU32(p, steps);
+    *p = '\0';
+    GUI_SetColor((mpu_ok != 0U) ? COL_GREEN : COL_SUBTLE);
+    GUI_SetFont(&GUI_Font32B_1);
     x = 224 - GUI_GetStringDistX(buf);
-    GUI_DispStringAt(buf, x, 216);
+    GUI_DispStringAt(buf, x, 214);
 }
 
 /* P2 静态页面：个人姓名 / 学号 / 专业 + 底部触摸按钮 */
@@ -1103,6 +1217,8 @@ static void Task_Gui(void *pvParameters)
     uint8_t  last_touch_down = 0U;
     uint32_t run_s;
     uint32_t last_run = 0xFFFFFFFFUL;
+    uint32_t steps, last_steps = 0xFFFFFFFFUL;
+    uint8_t  mpu_ok, last_mpu_ok = 0xFFU;
     GUI_PID_STATE st;
 
     (void)pvParameters;
@@ -1145,28 +1261,34 @@ static void Task_Gui(void *pvParameters)
         if (drawn_page == PAGE_MONITOR)
         {
             taskENTER_CRITICAL();
-            valid = s_show_valid;
-            neg   = s_show_t_neg;
-            ti    = s_show_t_int;
-            td    = s_show_t_dec;
-            hi    = s_show_h_int;
-            hd    = s_show_h_dec;
+            valid  = s_show_valid;
+            neg    = s_show_t_neg;
+            ti     = s_show_t_int;
+            td     = s_show_t_dec;
+            hi     = s_show_h_int;
+            hd     = s_show_h_dec;
+            steps  = s_step_count;
+            mpu_ok = s_mpu_ok;
             taskEXIT_CRITICAL();
 
             run_s = (uint32_t)(xTaskGetTickCount() / Ms_To_Ticks(1000U));
             if ((valid != last_valid) || (neg != last_neg) ||
                 (ti != last_ti) || (td != last_td) ||
                 (hi != last_hi) || (hd != last_hd) ||
-                (run_s != last_run))
+                (run_s != last_run) || (steps != last_steps) ||
+                (mpu_ok != last_mpu_ok))
             {
-                UI_UpdatePage1Dynamic(valid, neg, ti, td, hi, hd, run_s);
-                last_valid = valid;
-                last_neg   = neg;
-                last_ti    = ti;
-                last_td    = td;
-                last_hi    = hi;
-                last_hd    = hd;
-                last_run   = run_s;
+                UI_UpdatePage1Dynamic(valid, neg, ti, td, hi, hd, run_s,
+                                      steps, mpu_ok);
+                last_valid  = valid;
+                last_neg    = neg;
+                last_ti     = ti;
+                last_td     = td;
+                last_hi     = hi;
+                last_hd     = hd;
+                last_run    = run_s;
+                last_steps  = steps;
+                last_mpu_ok = mpu_ok;
             }
         }
 
@@ -1185,6 +1307,8 @@ typedef enum
     CMD_DHT,
     CMD_ALL_OFF,
     CMD_PAGE,
+    CMD_STEP,
+    CMD_STEP_CLR,
     CMD_HELP
 } CmdId_t;
 
@@ -1207,11 +1331,17 @@ static const CmdAlias_t CMD_ALIAS[] =
     { "0",     (uint8_t)CMD_ALL_OFF },
     { "off",   (uint8_t)CMD_ALL_OFF },
     { "all",   (uint8_t)CMD_ALL_OFF },
-    { "p",     (uint8_t)CMD_PAGE    },
-    { "page",  (uint8_t)CMD_PAGE    },
-    { "next",  (uint8_t)CMD_PAGE    },
-    { "?",     (uint8_t)CMD_HELP    },
-    { "help",  (uint8_t)CMD_HELP    }
+    { "p",     (uint8_t)CMD_PAGE     },
+    { "page",  (uint8_t)CMD_PAGE     },
+    { "next",  (uint8_t)CMD_PAGE     },
+    { "6",     (uint8_t)CMD_STEP     },
+    { "step",  (uint8_t)CMD_STEP     },
+    { "steps", (uint8_t)CMD_STEP     },
+    { "c",     (uint8_t)CMD_STEP_CLR },
+    { "clr",   (uint8_t)CMD_STEP_CLR },
+    { "clear", (uint8_t)CMD_STEP_CLR },
+    { "?",     (uint8_t)CMD_HELP     },
+    { "help",  (uint8_t)CMD_HELP     }
 };
 #define CMD_ALIAS_NUM ((uint8_t)(sizeof(CMD_ALIAS) / sizeof(CMD_ALIAS[0])))
 
@@ -1264,8 +1394,15 @@ static void CMD_Exec(const char *cmd)
     case CMD_PAGE:
         s_page = (uint8_t)((s_page == PAGE_MONITOR) ? PAGE_INFO : PAGE_MONITOR);
         break;
+    case CMD_STEP:
+        STEP_PrintCount();
+        break;
+    case CMD_STEP_CLR:
+        s_step_count = 0U;
+        STEP_PrintCount();
+        break;
     case CMD_HELP:
-        UART_SendStr("1=RED 2=GREEN 3=BLUE 4=BEEP 5=DHT 0=OFF P=PAGE\r\n");
+        UART_SendStr("1=RED 2=GREEN 3=BLUE 4=BEEP 5=DHT 6=STEP P=PAGE C=CLEAR\r\n");
         break;
     default:
         UART_SendStr("ERR:UNKNOWN\r\n");
@@ -1344,7 +1481,12 @@ static void Task_Serial(void *pvParameters)
                     UART_PutsRaw("OFF");
                 }
                 UART_PutsRaw(",BEEP=");
-                UART_PutsRaw((s_beep_on != 0U) ? "ON\r\n" : "OFF\r\n");
+                UART_PutsRaw((s_beep_on != 0U) ? "ON" : "OFF");
+                UART_PutsRaw(",MPU=");
+                UART_PutsRaw((s_mpu_ok != 0U) ? "OK" : "ERR");
+                UART_PutsRaw(",STEP=");
+                UART_PutURaw(s_step_count);
+                UART_PutsRaw("\r\n");
                 Uart_Unlock();
             }
         }
@@ -1392,6 +1534,7 @@ int main(void)
     (void)xTaskCreate(Task_Led,    "LED",    STACK_LED,    NULL, PRIO_LED,    NULL);
     (void)xTaskCreate(Task_Buzzer, "BEEP",   STACK_BEEP,   NULL, PRIO_BEEP,   NULL);
     (void)xTaskCreate(Task_Dht11,  "DHT11",  STACK_DHT,    NULL, PRIO_DHT,    NULL);
+    (void)xTaskCreate(Task_Step,   "STEP",   STACK_STEP,   NULL, PRIO_STEP,   NULL);
     (void)xTaskCreate(Task_Gui,    "GUI",    STACK_GUI,    NULL, PRIO_GUI,    NULL);
 
     vTaskStartScheduler();              /* 启动调度器，正常情况下不会返回 */
